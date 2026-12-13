@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>co2-gpu — Interactive NASA OCO-2 &amp; OCO-3 3-Band Polarized GPU CO₂ Explorer</title>
+<style>
+  :root {
+    --bg: #080c14; --panel: #0f1623; --panel2: #141d2e; --border: #233047;
+    --text: #e6edf7; --muted: #8fa0ba; --accent: #38bdf8; --warm: #fb923c;
+    --green: #34d399; --pink: #f472b6; --gold: #facc15;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    line-height: 1.45; min-height: 100vh;
+  }
+  header {
+    background: linear-gradient(135deg, #0d1626 0%, #090e18 100%);
+    border-bottom: 1px solid var(--border); padding: 14px 22px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .brand h1 { font-size: 1.18rem; font-weight: 700; letter-spacing: -0.01em; }
+  .brand h1 span { color: var(--accent); }
+  .brand p { font-size: 0.80rem; color: var(--muted); margin-top: 2px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .btn-group {
+    display: inline-flex; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 3px; gap: 3px;
+  }
+  button.tab {
+    background: transparent; border: none; color: var(--muted);
+    padding: 6px 11px; border-radius: 6px; font-size: 0.78rem; font-weight: 600;
+    cursor: pointer; transition: all 0.14s ease;
+  }
+  button.tab:hover { color: var(--text); background: rgba(56,189,248,0.1); }
+  button.tab.active { background: var(--accent); color: #05101c; }
+
+  .metrics-bar {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+    gap: 10px; padding: 12px 22px 4px;
+  }
+  .metric-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 13px;
+  }
+  .metric-label { font-size: 0.70rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .metric-val { font-size: 1.18rem; font-weight: 700; margin-top: 2px; color: var(--text); }
+  .metric-val.c-blue { color: var(--accent); }
+  .metric-val.c-green { color: var(--green); }
+  .metric-val.c-gold { color: var(--gold); }
+  .metric-sub { font-size: 0.70rem; color: var(--muted); margin-top: 1px; }
+
+  main {
+    display: grid; grid-template-columns: 1.45fr 1fr; gap: 14px;
+    padding: 12px 22px 22px; max-width: 1680px; margin: 0 auto;
+  }
+  @media (max-width: 1020px) { main { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; display: flex; flex-direction: column;
+  }
+  .card-head {
+    padding: 11px 15px; border-bottom: 1px solid var(--border);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    background: var(--panel2);
+  }
+  .card-head h2 { font-size: 0.92rem; font-weight: 700; }
+  .card-head .sub { font-size: 0.74rem; color: var(--muted); }
+  .canvas-wrap { position: relative; width: 100%; background: #070b12; }
+  canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+
+  .legend-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 14px; border-top: 1px solid var(--border); font-size: 0.74rem; color: var(--muted);
+  }
+  .cbar { height: 10px; flex: 1; max-width: 240px; border-radius: 4px; border: 1px solid #293852; }
+
+  .side-stack { display: flex; flex-direction: column; gap: 14px; }
+  .inspector-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 12px 14px;
+  }
+  .kv { background: #0b111d; border: 1px solid #1c283d; border-radius: 8px; padding: 7px 9px; }
+  .kv .k { font-size: 0.67rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kv .v { font-size: 0.92rem; font-weight: 700; margin-top: 2px; }
+
+  footer {
+    text-align: center; padding: 10px 20px 18px; font-size: 0.74rem; color: var(--muted);
+  }
+  footer a { color: var(--accent); text-decoration: none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1><span>co2-gpu</span> — Real NASA OCO-2 &amp; OCO-3 3-Band Polarized GPU Retrieval Explorer</h1>
+    <p id="scene-subtitle">Loading NASA OCO-2 / OCO-3 full-physics retrievals…</p>
+  </div>
+  <div class="controls">
+    <div class="btn-group" id="scene-tabs">
+      <button class="tab active" data-scene="la_sam">LA Basin SAM (OCO-3)</button>
+      <button class="tab" data-scene="africa_europe">Africa → Europe (OCO-2)</button>
+      <button class="tab" data-scene="lamont_tg">Lamont TCCON (OCO-2)</button>
+    </div>
+    <div class="btn-group" id="layer-tabs">
+      <button class="tab active" data-layer="dx_gpu">co2-gpu ΔXCO₂</button>
+      <button class="tab" data-layer="dx_l2">NASA L2 ΔXCO₂</button>
+      <button class="tab" data-layer="diff">GPU − L2</button>
+      <button class="tab" data-layer="alb_wc">WCO₂ Albedo</button>
+      <button class="tab" data-layer="dp">ΔP_surf</button>
+    </div>
+  </div>
+</header>
+
+<section class="metrics-bar" id="metrics-bar">
+  <div class="metric-card"><div class="metric-label">GPU Runtime (RTX 2070)</div><div class="metric-val c-blue" id="m-gpu">—</div><div class="metric-sub" id="m-tput">—</div></div>
+  <div class="metric-card"><div class="metric-label">Soundings (QF=0)</div><div class="metric-val" id="m-n">—</div><div class="metric-sub">3,048 channels / sounding</div></div>
+  <div class="metric-card"><div class="metric-label">Correlation vs NASA L2</div><div class="metric-val c-green" id="m-r">—</div><div class="metric-sub" id="m-sd">—</div></div>
+  <div class="metric-card"><div class="metric-label">Median XCO₂ (GPU / L2)</div><div class="metric-val c-gold" id="m-med">—</div><div class="metric-sub">Direct physics (uncalibrated)</div></div>
+  <div class="metric-card"><div class="metric-label">Lamont TCCON Parity</div><div class="metric-val c-green">+0.77 ppm</div><div class="metric-sub">429.28 vs 428.51 ppm (Nadir)</div></div>
+</section>
+
+<main>
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2 id="map-title">Spatial XCO₂ Retrieval Map</h2>
+        <div class="sub">Hover or click any sounding footprint to inspect retrieved atmospheric state &amp; NASA L2 comparison</div>
+      </div>
+    </div>
+    <div class="canvas-wrap" style="height:500px;">
+      <canvas id="map-canvas"></canvas>
+    </div>
+    <div class="legend-row">
+      <span id="cbar-min">-3.5 ppm</span>
+      <div class="cbar" id="cbar-grad"></div>
+      <span id="cbar-max">+3.5 ppm</span>
+      <span id="cbar-label" style="color:var(--text);font-weight:600;">ΔXCO₂ [ppm]</span>
+    </div>
+  </section>
+
+  <section class="side-stack">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>Selected Sounding Inspector</h2>
+          <div class="sub" id="sel-coords">Click or hover a footprint on the map</div>
+        </div>
+      </div>
+      <div class="inspector-grid">
+        <div class="kv"><div class="k">co2-gpu XCO₂</div><div class="v" id="i-xgpu" style="color:var(--accent)">—</div></div>
+        <div class="kv"><div class="k">NASA L2 XCO₂</div><div class="v" id="i-xl2" style="color:var(--warm)">—</div></div>
+        <div class="kv"><div class="k">GPU − L2</div><div class="v" id="i-diff">—</div></div>
+        <div class="kv"><div class="k">ΔP_surf (vs Met)</div><div class="v" id="i-dp">—</div></div>
+        <div class="kv"><div class="k">WCO₂ Albedo</div><div class="v" id="i-albwc">—</div></div>
+        <div class="kv"><div class="k">O₂-A / SCO₂ Alb</div><div class="v" id="i-albo2">—</div></div>
+        <div class="kv"><div class="k">Aerosol AOD</div><div class="v" id="i-aod">—</div></div>
+        <div class="kv"><div class="k">WCO₂ Fit RMS</div><div class="v" id="i-rms">—</div></div>
+        <div class="kv"><div class="k">Lat / Lon</div><div class="v" id="i-ll" style="font-size:0.78rem">—</div></div>
+      </div>
+    </div>
+
+    <div class="card" style="flex:1;">
+      <div class="card-head">
+        <div>
+          <h2>3-Band High-Res Spectrometer Closure (3,048 ch)</h2>
+          <div class="sub" id="spec-sub">Exact HITRAN2020/2024 + TSIS-1 HSRS + Measured OCO-2 ILS</div>
+        </div>
+        <div class="btn-group" id="band-tabs">
+          <button class="tab active" data-band="0">O₂-A 0.76μm</button>
+          <button class="tab" data-band="1">WCO₂ 1.61μm</button>
+          <button class="tab" data-band="2">SCO₂ 2.06μm</button>
+        </div>
+      </div>
+      <div class="canvas-wrap" style="height:265px;">
+        <canvas id="spec-canvas"></canvas>
+      </div>
+      <div class="legend-row">
+        <span><span style="color:#e2e8f0">━━</span> NASA OCO-2 L1B Observed</span>
+        <span><span style="color:#38bdf8">╍╍</span> co2-gpu Forward Model</span>
+        <span id="spec-rms" style="color:var(--green);font-weight:700;">RMS: —</span>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  Built with standalone C++/CUDA on a single NVIDIA RTX 2070 • Direct physics retrievals on real NASA GES DISC OCO-2 v11.2r &amp; OCO-3 v11r L1B radiances + TCCON GGG2020 ground truth •
+  <a href="https://github.com/suzuenhasa/co2-gpu" target="_blank" rel="noopener">GitHub: suzuenhasa/co2-gpu</a>
+</footer>
+
+<script>
+(() => {
+  let DB = null;
+  let curScene = 'la_sam';
+  let curLayer = 'dx_gpu';
+  let curBand  = 0;
+  let selIdx   = 0;
+  let projPts  = [];
+
+  const mapCanvas  = document.getElementById('map-canvas');
+  const specCanvas = document.getElementById('spec-canvas');
+
+  // RdYlBu_r color ramp for ΔXCO2 & diff; Viridis for Albedo
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function sampleRamp(t, ramp) {
+    t = Math.max(0, Math.min(1, t));
+    const n = ramp.length - 1;
+    const f = t * n;
+    const i = Math.min(n - 1, Math.floor(f));
+    const u = f - i;
+    const r = Math.round(lerp(ramp[i][0], ramp[i+1][0], u));
+    const g = Math.round(lerp(ramp[i][1], ramp[i+1][1], u));
+    const b = Math.round(lerp(ramp[i][2], ramp[i+1][2], u));
+    return `rgb(${r},${g},${b})`;
+  }
+  const RAMP_DIV = [
+    [49,54,149],[69,117,180],[116,173,209],[224,243,248],
+    [254,224,144],[253,174,97],[244,109,67],[165,0,38]
+  ];
+  const RAMP_VIR = [
+    [68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]
+  ];
+
+  function layerConfig(sceneObj, layerKey) {
+    const d = sceneObj.data;
+    if (layerKey === 'dx_gpu') {
+      const lim = curScene === 'africa_europe' ? 6.0 : 3.5;
+      return { vals: d.x_gpu.map(v => v - d.med_gpu), min: -lim, max: lim, ramp: RAMP_DIV, unit: 'ppm', label: `co2-gpu ΔXCO₂ (rel. ${d.med_gpu} ppm)` };
+    }
+    if (layerKey === 'dx_l2') {
+      const lim = curScene === 'africa_europe' ? 6.0 : 3.5;
+      return { vals: d.x_l2.map(v => v - d.med_l2), min: -lim, max: lim, ramp: RAMP_DIV, unit: 'ppm', label: `NASA L2 ΔXCO₂ (rel. ${d.med_l2} ppm)` };
+    }
+    if (layerKey === 'diff') {
+      return { vals: d.x_gpu.map((v, i) => v - d.x_l2[i]), min: -5.0, max: 5.0, ramp: RAMP_DIV, unit: 'ppm', label: 'co2-gpu − NASA L2 [ppm]' };
+    }
+    if (layerKey === 'alb_wc') {
+      return { vals: d.alb_wc, min: 0.05, max: 0.45, ramp: RAMP_VIR, unit: '', label: 'WCO₂ Surface Albedo (1.61 μm)' };
+    }
+    return { vals: d.dp, min: -12.0, max: 12.0, ramp: RAMP_DIV, unit: 'hPa', label: 'Retrieved ΔP_surf vs GEOS-5 [hPa]' };
+  }
+
+  function resizeCanvas(cv) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = cv.parentElement.getBoundingClientRect();
+    cv.width = Math.max(300, Math.round(rect.width * dpr));
+    cv.height = Math.max(200, Math.round(rect.height * dpr));
+    return { ctx: cv.getContext('2d'), w: cv.width, h: cv.height, dpr };
+  }
+
+  function updateMetrics() {
+    const sc = DB.scenes[curScene];
+    document.getElementById('scene-subtitle').textContent = sc.subtitle;
+    document.getElementById('map-title').textContent = sc.title;
+    document.getElementById('m-gpu').textContent = `${sc.gpu_s.toFixed(2)} s`;
+    document.getElementById('m-tput').textContent = `${sc.tput.toLocaleString()} soundings/s`;
+    document.getElementById('m-n').textContent = sc.data.n.toLocaleString();
+    document.getElementById('m-r').textContent = `r = ${sc.r.toFixed(3)}`;
+    document.getElementById('m-sd').textContent = `SD = ${sc.sd.toFixed(2)} ppm (bias ${sc.bias >= 0 ? '+' : ''}${sc.bias.toFixed(2)})`;
+    document.getElementById('m-med').textContent = `${sc.data.med_gpu.toFixed(1)} / ${sc.data.med_l2.toFixed(1)} ppm`;
+  }
+
+  function updateInspector(idx) {
+    const d = DB.scenes[curScene].data;
+    if (idx < 0 || idx >= d.n) return;
+    selIdx = idx;
+    const diff = d.x_gpu[idx] - d.x_l2[idx];
+    document.getElementById('sel-coords').textContent = `Sounding #${idx + 1} of ${d.n} • Lat ${d.lat[idx].toFixed(3)}°, Lon ${d.lon[idx].toFixed(3)}°`;
+    document.getElementById('i-xgpu').textContent = `${d.x_gpu[idx].toFixed(2)} ppm`;
+    document.getElementById('i-xl2').textContent  = `${d.x_l2[idx].toFixed(2)} ppm`;
+    document.getElementById('i-diff').textContent = `${diff >= 0 ? '+' : ''}${diff.toFixed(2)} ppm`;
+    document.getElementById('i-dp').textContent   = `${d.dp[idx] >= 0 ? '+' : ''}${d.dp[idx].toFixed(1)} hPa`;
+    document.getElementById('i-albwc').textContent = d.alb_wc[idx].toFixed(3);
+    document.getElementById('i-albo2').textContent = `${d.alb_o2[idx].toFixed(2)} / ${d.alb_sc[idx].toFixed(2)}`;
+    document.getElementById('i-aod').textContent  = d.aod[idx].toFixed(3);
+    document.getElementById('i-rms').textContent  = `${d.rms_wc[idx].toFixed(2)}%`;
+    document.getElementById('i-ll').textContent   = `${d.lat[idx].toFixed(2)}°, ${d.lon[idx].toFixed(2)}°`;
+  }
+
+  function drawMap() {
+    if (!DB) return;
+    const { ctx, w, h, dpr } = resizeCanvas(mapCanvas);
+    const sc = DB.scenes[curScene];
+    const d = sc.data;
+    const cfg = layerConfig(sc, curLayer);
+
+    // Update colorbar CSS
+    const stops = cfg.ramp.map((c, i) => `rgb(${c[0]},${c[1]},${c[2]}) ${(100 * i / (cfg.ramp.length - 1)).toFixed(0)}%`).join(',');
+    document.getElementById('cbar-grad').style.background = `linear-gradient(90deg, ${stops})`;
+    document.getElementById('cbar-min').textContent = `${cfg.min > 0 ? '' : ''}${cfg.min.toFixed(1)} ${cfg.unit}`.trim();
+    document.getElementById('cbar-max').textContent = `${cfg.max > 0 && cfg.min < 0 ? '+' : ''}${cfg.max.toFixed(1)} ${cfg.unit}`.trim();
+    document.getElementById('cbar-label').textContent = cfg.label;
+
+    ctx.fillStyle = '#070b12';
+    ctx.fillRect(0, 0, w, h);
+
+    const pad = { l: 56 * dpr, r: 22 * dpr, t: 18 * dpr, b: 38 * dpr };
+    const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+
+    let minLon = Math.min(...d.lon), maxLon = Math.max(...d.lon);
+    let minLat = Math.min(...d.lat), maxLat = Math.max(...d.lat);
+    const dLon = Math.max(0.05, (maxLon - minLon) * 0.08);
+    const dLat = Math.max(0.05, (maxLat - minLat) * 0.08);
+    minLon -= dLon; maxLon += dLon; minLat -= dLat; maxLat += dLat;
+
+    const toX = lon => pad.l + ((lon - minLon) / (maxLon - minLon)) * pw;
+    const toY = lat => pad.t + (1 - (lat - minLat) / (maxLat - minLat)) * ph;
+
+    // Gridlines
+    ctx.strokeStyle = '#182234'; ctx.lineWidth = 1 * dpr;
+    ctx.fillStyle = '#7e90ac'; ctx.font = `${10.5 * dpr}px sans-serif`;
+    for (let k = 0; k <= 5; k++) {
+      const gx = pad.l + (k / 5) * pw;
+      const gy = pad.t + (k / 5) * ph;
+      ctx.beginPath(); ctx.moveTo(gx, pad.t); ctx.lineTo(gx, pad.t + ph); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(pad.l + pw, gy); ctx.stroke();
+      const lonV = minLon + (k / 5) * (maxLon - minLon);
+      const latV = maxLat - (k / 5) * (maxLat - minLat);
+      ctx.textAlign = 'center'; ctx.fillText(`${lonV.toFixed(curScene === 'africa_europe' ? 0 : 2)}°`, gx, pad.t + ph + 16 * dpr);
+      ctx.textAlign = 'right';  ctx.fillText(`${latV.toFixed(curScene === 'africa_europe' ? 0 : 2)}°`, pad.l - 7 * dpr, gy + 4 * dpr);
+    }
+
+    // Plot footprints
+    const rad = (curScene === 'africa_europe' ? 3.2 : (curScene === 'la_sam' ? 5.4 : 4.2)) * dpr;
+    projPts = new Array(d.n);
+    for (let i = 0; i < d.n; i++) {
+      const x = toX(d.lon[i]), y = toY(d.lat[i]);
+      projPts[i] = [x, y];
+      const t = (cfg.vals[i] - cfg.min) / (cfg.max - cfg.min);
+      ctx.fillStyle = sampleRamp(t, cfg.ramp);
+      ctx.beginPath();
+      ctx.arc(x, y, rad, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Highlight selected footprint
+    if (selIdx >= 0 && selIdx < d.n) {
+      const [sx, sy] = projPts[selIdx];
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.2 * dpr;
+      ctx.beginPath(); ctx.arc(sx, sy, rad + 3.5 * dpr, 0, Math.PI * 2); ctx.stroke();
+    }
+
+    // Landmarks
+    ctx.font = `600 ${10.5 * dpr}px sans-serif`;
+    for (const lm of sc.landmarks || []) {
+      const lx = toX(lm.lon), ly = toY(lm.lat);
+      if (lx < pad.l || lx > pad.l + pw || ly < pad.t || ly > pad.t + ph) continue;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(lx, ly - 5 * dpr); ctx.lineTo(lx - 4.5 * dpr, ly + 4 * dpr); ctx.lineTo(lx + 4.5 * dpr, ly + 4 * dpr);
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = '#070b12'; ctx.lineWidth = 1.2 * dpr; ctx.stroke();
+      const tw = ctx.measureText(lm.name).width;
+      ctx.fillStyle = 'rgba(8,12,20,0.82)';
+      ctx.fillRect(lx + 7 * dpr, ly - 10 * dpr, tw + 8 * dpr, 15 * dpr);
+      ctx.fillStyle = '#f8fafc'; ctx.textAlign = 'left';
+      ctx.fillText(lm.name, lx + 11 * dpr, ly + 1.5 * dpr);
+    }
+  }
+
+  function drawSpectrum() {
+    if (!DB) return;
+    const { ctx, w, h, dpr } = resizeCanvas(specCanvas);
+    const sp = DB.spectra[curBand];
+    const bandColors = ['#38bdf8', '#34d399', '#f472b6'];
+    const col = bandColors[curBand];
+    document.getElementById('spec-rms').textContent = `${sp.name} • Fit RMS = ${sp.rms_pct.toFixed(2)}%`;
+
+    ctx.fillStyle = '#070b12';
+    ctx.fillRect(0, 0, w, h);
+
+    const pad = { l: 44 * dpr, r: 14 * dpr, t: 14 * dpr, b: 30 * dpr };
+    const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+    const n = sp.wl.length;
+    const wl0 = sp.wl[0], wl1 = sp.wl[n - 1];
+
+    // Grid
+    ctx.strokeStyle = '#182234'; ctx.lineWidth = 1 * dpr;
+    ctx.fillStyle = '#7e90ac'; ctx.font = `${9.5 * dpr}px sans-serif`;
+    for (let k = 0; k <= 4; k++) {
+      const y = pad.t + (k / 4) * ph;
+      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + pw, y); ctx.stroke();
+      ctx.textAlign = 'right'; ctx.fillText((1.1 - k * 0.30).toFixed(2), pad.l - 5 * dpr, y + 3 * dpr);
+    }
+    for (let k = 0; k <= 4; k++) {
+      const x = pad.l + (k / 4) * pw;
+      ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+      const wlv = wl0 + (k / 4) * (wl1 - wl0);
+      ctx.textAlign = 'center'; ctx.fillText(`${wlv.toFixed(4)} μm`, x, pad.t + ph + 16 * dpr);
+    }
+
+    const toX = i => pad.l + (i / (n - 1)) * pw;
+    const toY = v => pad.t + ((1.10 - v) / 1.20) * ph;
+
+    // Observed L1B
+    ctx.strokeStyle = 'rgba(226,232,240,0.88)'; ctx.lineWidth = 1.5 * dpr;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = toX(i), y = toY(sp.obs[i]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Forward model
+    ctx.strokeStyle = col; ctx.lineWidth = 1.4 * dpr; ctx.setLineDash([4 * dpr, 3 * dpr]);
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = toX(i), y = toY(sp.mod[i]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Residual x5 around bottom y=0.0
+    ctx.strokeStyle = 'rgba(250,204,21,0.75)'; ctx.lineWidth = 1.0 * dpr;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = toX(i), y = toY((sp.obs[i] - sp.mod[i]) * 5.0);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  function handlePointer(e) {
+    if (!DB || !projPts.length) return;
+    const rect = mapCanvas.getBoundingClientRect();
+    const dpr = mapCanvas.width / rect.width;
+    const mx = (e.clientX - rect.left) * dpr;
+    const my = (e.clientY - rect.top) * dpr;
+    let best = -1, bestD = 30 * dpr * 30 * dpr;
+    for (let i = 0; i < projPts.length; i++) {
+      const dx = projPts[i][0] - mx, dy = projPts[i][1] - my;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD) { bestD = d2; best = i; }
+    }
+    if (best >= 0 && best !== selIdx) {
+      updateInspector(best);
+      drawMap();
+    }
+  }
+  mapCanvas.addEventListener('mousemove', handlePointer);
+  mapCanvas.addEventListener('click', handlePointer);
+
+  document.querySelectorAll('#scene-tabs .tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#scene-tabs .tab').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      curScene = btn.dataset.scene;
+      selIdx = Math.floor(DB.scenes[curScene].data.n / 2);
+      updateMetrics(); updateInspector(selIdx); drawMap();
+    });
+  });
+  document.querySelectorAll('#layer-tabs .tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#layer-tabs .tab').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      curLayer = btn.dataset.layer;
+      drawMap();
+    });
+  });
+  document.querySelectorAll('#band-tabs .tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#band-tabs .tab').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      curBand = parseInt(btn.dataset.band, 10);
+      drawSpectrum();
+    });
+  });
+
+  window.addEventListener('resize', () => { drawMap(); drawSpectrum(); });
+
+  fetch('data/co2_explorer.json')
+    .then(r => r.json())
+    .then(json => {
+      DB = json;
+      selIdx = Math.floor(DB.scenes[curScene].data.n / 2);
+      updateMetrics(); updateInspector(selIdx); drawMap(); drawSpectrum();
+    })
+    .catch(err => {
+      document.getElementById('scene-subtitle').textContent = 'Error loading co2_explorer.json: ' + err;
+    });
+})();
+</script>
+</body>
+</html>

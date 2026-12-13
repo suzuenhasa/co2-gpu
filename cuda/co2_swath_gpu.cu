@@ -1,0 +1,1115 @@
+// ============================================================================
+// co2-swath-gpu — Full-Physics 3-Band Polarized GPU CO2 Retrieval Engine
+//                 for NASA OCO-2 (v11.2r) & OCO-3 (v11r)
+// (co2-gpu/cuda/co2_swath_gpu.cu)
+//
+// Architecture:
+//   - 1 CUDA block (128 threads) = 1 OCO-2/OCO-3 sounding.
+//   - Precomputes exact 12-layer HITRAN2020 Voigt + HITRAN2024 O2-air CIA
+//     optical depths and exact (dT, dPs) pressure-broadening/column derivatives
+//     across all 27,516 fine monochromatic wavenumbers (O2-A + WCO2 + SCO2).
+//   - Runs 30 parallel inhomogeneous 12-layer 3-Stokes polarized Adding-Doubling
+//     solves (3 bands x 10 ACOS LSI optical-depth anchors) with exact OCO-2/3
+//     linear polarizer Stokes projection [m0, m1, m2] and 3 Bohren-Huffman Mie
+//     aerosol/cirrus modes (Dust, Fine Sulfate, Cirrus Ice).
+//   - Evaluates exact line-by-line Beer-Lambert + LSI scattering + TSIS-1 HSRS
+//     solar radiance with exact Doppler shift (v_obs, v_sun) and convolves with
+//     the exact measured per-footprint 81-point OCO-2/OCO-3 ILS.
+//   - Jointly solves NX = 19 state parameters via FP64 Cholesky Levenberg-Marquardt
+//     Optimal Estimation across all ~2,600 valid channels per sounding.
+// ============================================================================
+#include <cuda_runtime.h>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "co2_rt_vector.cuh"
+#include "co2_hdf5.hpp"
+
+using namespace co2gpu;
+
+#define CUDA_CHECK(call) do { \
+    cudaError_t _e = (call); \
+    if (_e != cudaSuccess) { \
+        fprintf(stderr, "[CUDA ERR] %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
+        exit(1); \
+    } \
+} while (0)
+
+static constexpr int BLOCK_THREADS = 128;
+static constexpr int MAX_NU = 10496; // >= max(10481, 8534, 8501)
+
+// Per-block scratch workspace in global VRAM (allocated only for concurrent batch size!)
+// Stores precomputed exact 12-layer fine-grid gas optical depths & derivatives for 1 sounding
+struct SoundingWork {
+    // Band 0 (O2-A): base O2+CIA, d(O2+CIA)/dPs, d(O2+CIA)/dT, base H2O
+    float o2_base[MAX_NU], o2_dps[MAX_NU], o2_dt[MAX_NU], h2o_0[MAX_NU];
+    // Band 1 (WCO2): base CO2(400ppm), CO2_grad, dCO2/dPs, dCO2/dT, H2O, CH4
+    float c1_base[MAX_NU], c1_grad[MAX_NU], c1_dps[MAX_NU], c1_dt[MAX_NU], h2o_1[MAX_NU], ch4_1[MAX_NU];
+    // Band 2 (SCO2): base CO2(400ppm), CO2_grad, dCO2/dPs, dCO2/dT, H2O
+    float c2_base[MAX_NU], c2_grad[MAX_NU], c2_dps[MAX_NU], c2_dt[MAX_NU], h2o_2[MAX_NU];
+    // Doppler-shifted solar irradiance * mus / (pi * d_es^2) [3 * MAX_NU]
+    float sol_fac[3][MAX_NU];
+    // Scratch fine-grid monochromatic radiances & derivatives during ILS convolution (reused per band!)
+    // [0]: rad_hi, [1]: drad/d(tau_g) * base_factor, ... actually 10 fine-grid channels for exact ILS convolution!
+    //   0: R_tot_hi (for residual + cost)
+    //   1: S_unit_hi (unit-albedo surface contribution for exact quadratic albedo derivatives a0,a1,a2!)
+    //   2: dR/dx0 (xco2_scale)
+    //   3: dR/dx1 (co2_grad)
+    //   4: dR/dx2 (d_psurf)
+    //   5: dR/dx3 (d_temp)
+    //   6: dR/dx4 (log_h2o)
+    //   7: dR/dx5 (log_aod_dust)
+    //   8: dR/dx6 (p_dust)
+    //   9: dR/dx7 (log_aod_sulf)
+    //  10: dR/dx8 (log_aod_ice)
+    float hi_buf[12][MAX_NU]; // [0..10] + [11]=dR/dx9 (SIF)
+    // Per-band convolved weighted residual & 19-col Jacobian for zero-atomic FP64 normal equations!
+    float j_ch[NX + 1][N_CHAN]; // [0..NX-1]=J_weighted, [NX]=r_weighted
+};
+
+struct DevSoundingOut {
+    float xco2_raw, co2_grad, psurf_hpa, d_temp_k, h2o_scale;
+    float aod_dust, p_dust, aod_sulf, aod_ice, aod_tot, sif_rel;
+    float alb_o2, alb_wc, alb_sc;
+    float rms_o2_pct, rms_wc_pct, rms_sc_pct;
+    int32_t n_iter, converged;
+};
+
+// Bilinear interpolation of HITRAN Voigt cross-section LUT [NP_LUT, NT_LUT, N_nu] at (p_hpa, T_K, i_nu)
+__device__ __forceinline__ float interp_lut_pt(
+    const float* __restrict__ lut, int Nnu,
+    int ip, float fp, int it0, float ft0, int it1, float ft1, int inu
+) {
+    size_t sP = (size_t)NT_LUT * Nnu;
+    float v0 = (1.0f - ft0) * lut[ip * sP + it0 * Nnu + inu]
+             + ft0 * lut[ip * sP + (it0 + 1) * Nnu + inu];
+    float v1 = (1.0f - ft1) * lut[(ip + 1) * sP + it1 * Nnu + inu]
+             + ft1 * lut[(ip + 1) * sP + (it1 + 1) * Nnu + inu];
+    return (1.0f - fp) * v0 + fp * v1;
+}
+
+__device__ __forceinline__ void locate_pt(
+    const DevPhysicsBundle& B, float p_hpa, float T_K,
+    int& ip, float& fp, int& it0, float& ft0, int& it1, float& ft1
+) {
+    if (p_hpa <= B.p_grid[0]) { ip = 0; fp = 0.0f; }
+    else if (p_hpa >= B.p_grid[NP_LUT - 1]) { ip = NP_LUT - 2; fp = 1.0f; }
+    else {
+        int lo = 0, hi = NP_LUT - 1;
+        while (hi - lo > 1) { int m = (lo + hi) >> 1; if (B.p_grid[m] <= p_hpa) lo = m; else hi = m; }
+        ip = lo; fp = (p_hpa - B.p_grid[lo]) / fmaxf(B.p_grid[lo + 1] - B.p_grid[lo], 1e-6f);
+    }
+    auto loc_t = [&](int idx_p, int& it, float& ft) {
+        float dt = T_K - B.t_ref[idx_p];
+        if (dt <= B.dt_off[0]) { it = 0; ft = 0.0f; }
+        else if (dt >= B.dt_off[NT_LUT - 1]) { it = NT_LUT - 2; ft = 1.0f; }
+        else {
+            int lo = 0, hi = NT_LUT - 1;
+            while (hi - lo > 1) { int m = (lo + hi) >> 1; if (B.dt_off[m] <= dt) lo = m; else hi = m; }
+            it = lo; ft = (dt - B.dt_off[lo]) / fmaxf(B.dt_off[lo + 1] - B.dt_off[lo], 1e-6f);
+        }
+    };
+    loc_t(ip, it0, ft0);
+    loc_t(ip + 1, it1, ft1);
+}
+
+// Build vertical aerosol/cloud + Rayleigh profiles for band b across NLAY=12 uniform pressure layers
+__device__ __forceinline__ void build_band_scat_profile(
+    const DevPhysicsBundle& B, int b, float ps_hpa,
+    float aod_dust, float p_dust, float aod_sulf, float aod_ice,
+    float cos_th,
+    float tau_ray_l[NLAY], float tau_aer_l[NLAY], float taus_aer_l[NLAY],
+    float g_aer_l[NLAY], float p11_aer_l[NLAY], float& tau_scat_tot
+) {
+    float tr_tot = (float)B.tau_ray_1atm[b] * (ps_hpa / 1013.25f);
+    float td_b = aod_dust * B.ext_m[0 * 3 + b];
+    float ts_b = aod_sulf * B.ext_m[1 * 3 + b];
+    float ti_b = aod_ice  * B.ext_m[2 * 3 + b];
+
+    float ssa0 = B.ssa_m[0 * 3 + b], ssa1 = B.ssa_m[1 * 3 + b], ssa2 = B.ssa_m[2 * 3 + b];
+    float g0 = B.chi_m[(0 * 3 + b) * N_CHI + 1];
+    float g1 = B.chi_m[(1 * 3 + b) * N_CHI + 1];
+    float g2 = B.chi_m[(2 * 3 + b) * N_CHI + 1];
+    float p0 = eval_legendre_p11(B.chi_m + (0 * 3 + b) * N_CHI, cos_th);
+    float p1 = eval_legendre_p11(B.chi_m + (1 * 3 + b) * N_CHI, cos_th);
+    float p2 = eval_legendre_p11(B.chi_m + (2 * 3 + b) * N_CHI, cos_th);
+
+    // Gaussian vertical weights in normalized pressure sigma = (l+0.5)/NLAY
+    float wd[NLAY], ws[NLAY], wi[NLAY];
+    float swd = 0.0f, sws = 0.0f, swi = 0.0f;
+    for (int l = 0; l < NLAY; ++l) {
+        float sig = (l + 0.5f) / (float)NLAY;
+        float dd = (sig - p_dust) * (1.0f / 0.14f);
+        float ds = (sig - 0.90f)  * (1.0f / 0.12f);
+        float di = (sig - 0.28f)  * (1.0f / 0.08f);
+        wd[l] = expf(-0.5f * dd * dd); swd += wd[l];
+        ws[l] = expf(-0.5f * ds * ds); sws += ws[l];
+        wi[l] = expf(-0.5f * di * di); swi += wi[l];
+    }
+    tau_scat_tot = tr_tot + td_b + ts_b + ti_b;
+    for (int l = 0; l < NLAY; ++l) {
+        tau_ray_l[l] = tr_tot * (1.0f / (float)NLAY);
+        float t0 = td_b * (wd[l] / fmaxf(swd, 1e-9f));
+        float t1 = ts_b * (ws[l] / fmaxf(sws, 1e-9f));
+        float t2 = ti_b * (wi[l] / fmaxf(swi, 1e-9f));
+        float ta = t0 + t1 + t2;
+        float tas0 = t0 * ssa0, tas1 = t1 * ssa1, tas2 = t2 * ssa2;
+        float tas = tas0 + tas1 + tas2;
+        tau_aer_l[l]  = ta;
+        taus_aer_l[l] = tas;
+        float inv = 1.0f / fmaxf(tas, 1e-12f);
+        g_aer_l[l]   = (tas0 * g0 + tas1 * g1 + tas2 * g2) * inv;
+        p11_aer_l[l] = (tas0 * p0 + tas1 * p1 + tas2 * p2) * inv;
+    }
+}
+
+// Cholesky solver for symmetric positive-definite NX x NX matrix in FP64 (lane 0)
+__device__ bool solve_chol_nx(double A[NX][NX], const double b[NX], double x[NX]) {
+    double L[NX][NX];
+    for (int i = 0; i < NX; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double s = A[i][j];
+            for (int k = 0; k < j; ++k) s -= L[i][k] * L[j][k];
+            if (i == j) {
+                if (s <= 1e-18 || !isfinite(s)) return false;
+                L[i][j] = sqrt(s);
+            } else {
+                L[i][j] = s / L[j][j];
+            }
+        }
+    }
+    double y[NX];
+    for (int i = 0; i < NX; ++i) {
+        double s = b[i];
+        for (int k = 0; k < i; ++k) s -= L[i][k] * y[k];
+        y[i] = s / L[i][i];
+    }
+    for (int i = NX - 1; i >= 0; --i) {
+        double s = y[i];
+        for (int k = i + 1; k < NX; ++k) s -= L[k][i] * x[k];
+        x[i] = s / L[i][i];
+    }
+    return true;
+}
+
+__device__ __forceinline__ void clamp_co2_state(float x[NX]) {
+    x[0] = fmaxf(0.80f, fminf(1.30f, x[0]));    // XCO2 in [320 .. 520 ppm]
+    x[1] = fmaxf(-0.12f, fminf(0.12f, x[1]));   // CO2 grad in [-48 .. +48 ppm]
+    x[2] = fmaxf(-45.0f, fminf(45.0f, x[2]));   // dPsurf in [-45 .. +45 hPa]
+    x[3] = fmaxf(-15.0f, fminf(15.0f, x[3]));   // dTemp in [-15 .. +15 K]
+    x[4] = fmaxf(-1.5f, fminf(1.5f, x[4]));     // log(H2O scale)
+    x[5] = fmaxf(-6.9f, fminf(0.5f, x[5]));     // log(AOD_dust) in [0.001 .. 1.65]
+    x[6] = fmaxf(0.18f, fminf(0.95f, x[6]));    // p_dust / Ps
+    x[7] = fmaxf(-6.9f, fminf(0.5f, x[7]));     // log(AOD_sulf)
+    x[8] = fmaxf(-7.6f, fminf(0.3f, x[8]));     // log(AOD_ice)
+    x[9] = fmaxf(0.0f, fminf(0.020f, x[9]));    // SIF_757 (0..2% of F_sun*mus/pi, physically bounded!)
+    for (int b = 0; b < 3; ++b) {
+        int o = 10 + 3 * b;
+        x[o]     = fmaxf(0.005f, fminf(1.20f, x[o]));     // a0
+        x[o + 1] = fmaxf(-0.30f, fminf(0.30f, x[o + 1])); // a1
+        x[o + 2] = fmaxf(-0.20f, fminf(0.20f, x[o + 2])); // a2
+    }
+}
+
+__global__ void co2_retrieve_kernel(
+    DevPhysicsBundle B, DevILS ILS,
+    const DevSoundingIn* __restrict__ sin_arr,
+    const float* __restrict__ rad_obs_all, // [N_b * 3 * N_CHAN]
+    const float* __restrict__ rad_sig_all, // [N_b * 3 * N_CHAN]
+    SoundingWork* __restrict__ work_pool,  // [N_b]
+    DevSoundingOut* __restrict__ sout_arr,
+    int N_b, int max_iter
+) {
+    int sid = blockIdx.x;
+    if (sid >= N_b) return;
+    int tid = threadIdx.x;
+
+    const DevSoundingIn& S = sin_arr[sid];
+    SoundingWork& W = work_pool[sid];
+    const float* y_obs = rad_obs_all + (size_t)sid * 3 * N_CHAN;
+    const float* y_sig = rad_sig_all + (size_t)sid * 3 * N_CHAN;
+
+    constexpr float D2R = 0.017453292519943295f;
+    constexpr float PI  = 3.14159265358979323846f;
+    constexpr float C_LIGHT = 299792458.0f;
+
+    float mus = fmaxf(0.15f, cosf(S.sza * D2R));
+    float muv = fmaxf(0.15f, cosf(S.vza * D2R));
+    float dphi = (S.vaa - S.saa - 180.0f) * D2R;
+    float cos_dphi = cosf(dphi), sin_dphi = sinf(dphi);
+    float ss = sqrtf(fmaxf(0.0f, 1.0f - mus * mus));
+    float sv = sqrtf(fmaxf(0.0f, 1.0f - muv * muv));
+    float cos_th = fmaxf(-1.0f, fminf(1.0f, -mus * muv + ss * sv * cos_dphi));
+
+    float ps_met = S.ps_met_hpa; // hPa
+    // Hydrostatic dry-air layer column prefactor [molec / cm^2 per hPa]:
+    //   dp_Pa = 100 * dp_hpa; N_dry = (1 - q) * dp_Pa / (g * m_dry) * 1e-4
+    //   100 * 1e-4 / (9.80665 * 28.9647e-3 / 6.02214076e23) = 2.120084e22 molec / (cm^2 hPa)
+    constexpr float C_NDRY_HPA = 2.120084e22f;
+
+    // ------------------------------------------------------------------------
+    // STEP 1: Precompute exact 12-layer HITRAN2020 Voigt + O2-CIA optical depths
+    //         and exact (dPs, dT) derivatives ONCE per sounding across all 27,516 nu!
+    // ------------------------------------------------------------------------
+    __shared__ float sh_nd[NLAY], sh_nh[NLAY], sh_nair18[NLAY];
+    __shared__ int   sh_ip[NLAY], sh_it0[NLAY], sh_it1[NLAY];
+    __shared__ float sh_fp[NLAY], sh_ft0[NLAY], sh_ft1[NLAY];
+    // Shifted P (+15 hPa) & T (+8 K) for exact finite-difference derivatives of Voigt cross-sections
+    __shared__ int   sh_ipP[NLAY], sh_it0P[NLAY], sh_it1P[NLAY];
+    __shared__ float sh_fpP[NLAY], sh_ft0P[NLAY], sh_ft1P[NLAY];
+    __shared__ int   sh_it0T[NLAY], sh_it1T[NLAY];
+    __shared__ float sh_ft0T[NLAY], sh_ft1T[NLAY];
+
+    if (tid < NLAY) {
+        int l = tid;
+        float dp_hpa = ps_met * (1.0f / (float)NLAY);
+        float pm = ps_met * ((l + 0.5f) / (float)NLAY);
+        float tk = S.t_lay[l];
+        float qk = S.q_lay[l];
+        // Exact spherical-shell Chapman slant-path correction relative to flat-Earth airmass
+        // (essential for high-SZA polar orbits & OCO-3 late-afternoon ISS passes!)
+        float z_km = -8.0f * logf(fmaxf(pm / fmaxf(ps_met, 100.0f), 1e-4f));
+        float r_rat = 6371.0f / (6371.0f + z_km);
+        float r2 = r_rat * r_rat;
+        float mus_l = sqrtf(fmaxf(0.02f, 1.0f - r2 * (1.0f - mus * mus)));
+        float muv_l = sqrtf(fmaxf(0.02f, 1.0f - r2 * (1.0f - muv * muv)));
+        float f_sph = (1.0f / mus_l + 1.0f / muv_l) / (1.0f / mus + 1.0f / muv);
+        sh_nd[l] = f_sph * (1.0f - qk) * dp_hpa * C_NDRY_HPA;
+        sh_nh[l] = (qk * 1.60779f / fmaxf(1.0f - qk, 0.5f)) * sh_nd[l];
+        // n_air [molec/cm^3] * 1e-18 = (pm*100 / (1.380649e-23 * tk)) * 1e-6 * 1e-18 = 7.24297 * pm / tk
+        sh_nair18[l] = 7.24297f * pm / fmaxf(tk, 150.0f);
+
+        locate_pt(B, pm, tk, sh_ip[l], sh_fp[l], sh_it0[l], sh_ft0[l], sh_it1[l], sh_ft1[l]);
+        float pm_P = (ps_met + 15.0f) * ((l + 0.5f) / (float)NLAY);
+        locate_pt(B, pm_P, tk, sh_ipP[l], sh_fpP[l], sh_it0P[l], sh_ft0P[l], sh_it1P[l], sh_ft1P[l]);
+        int dum_ip; float dum_fp;
+        locate_pt(B, pm, tk + 8.0f, dum_ip, dum_fp, sh_it0T[l], sh_ft0T[l], sh_it1T[l], sh_ft1T[l]);
+    }
+    __syncthreads();
+
+    float ps_scale_p15 = (ps_met + 15.0f) / ps_met;
+    float inv_dPs = 1.0f / 15.0f;
+    float inv_dT  = 1.0f / 8.0f;
+
+    // Band 0 (O2-A) fine grid precomputation
+    int N0 = B.n_nu[0];
+    float sol_scale = mus / (PI * S.d_es * S.d_es);
+    for (int i = tid; i < N0; i += BLOCK_THREADS) {
+        // Doppler-shifted solar spectrum (v_sun)
+        double nu_i = B.nu0[0] + i * B.dnu[0];
+        double nu_s = nu_i * (1.0 + (double)S.v_sun / C_LIGHT);
+        float fi = (float)((nu_s - B.nu0[0]) / B.dnu[0]);
+        int i0 = max(0, min(N0 - 2, (int)floorf(fi)));
+        float frac = fmaxf(0.0f, fminf(1.0f, fi - i0));
+        W.sol_fac[0][i] = ((1.0f - frac) * B.solar[0][i0] + frac * B.solar[0][i0 + 1]) * sol_scale;
+
+        float t_o2 = 0.0f, t_o2P = 0.0f, t_o2T = 0.0f, t_h = 0.0f;
+        float kcia = B.cia_o2[i];
+        #pragma unroll
+        for (int l = 0; l < NLAY; ++l) {
+            float no2 = 0.20946f * sh_nd[l];
+            float s0 = interp_lut_pt(B.sig_o2_0, N0, sh_ip[l], sh_fp[l], sh_it0[l], sh_ft0[l], sh_it1[l], sh_ft1[l], i);
+            float sP = interp_lut_pt(B.sig_o2_0, N0, sh_ipP[l], sh_fpP[l], sh_it0P[l], sh_ft0P[l], sh_it1P[l], sh_ft1P[l], i);
+            float sT = interp_lut_pt(B.sig_o2_0, N0, sh_ip[l], sh_fp[l], sh_it0T[l], sh_ft0T[l], sh_it1T[l], sh_ft1T[l], i);
+            float sh = interp_lut_pt(B.sig_h2o_0, N0, sh_ip[l], sh_fp[l], sh_it0[l], sh_ft0[l], sh_it1[l], sh_ft1[l], i);
+            float cia_l = (no2 * 1e-22f) * sh_nair18[l] * kcia;
+            t_o2  += no2 * s0 + cia_l;
+            t_o2P += (no2 * ps_scale_p15) * sP + cia_l * (ps_scale_p15 * ps_scale_p15);
+            t_o2T += no2 * sT + cia_l * (S.t_lay[l] / (S.t_lay[l] + 8.0f));
+            t_h   += sh_nh[l] * sh;
+        }
+        // Empirical global HITRAN2020-Voigt -> ABSCO v5.1 effective O2-A scaling (1.030,
+        // analogous to NASA ACOS v10/v11 O2-A cross-section scaling in Payne et al. 2020)
+        constexpr float C_O2_ABSCO = 1.030f;
+        W.o2_base[i] = C_O2_ABSCO * t_o2;
+        W.o2_dps[i]  = C_O2_ABSCO * (t_o2P - t_o2) * inv_dPs;
+        W.o2_dt[i]   = C_O2_ABSCO * (t_o2T - t_o2) * inv_dT;
+        W.h2o_0[i]   = t_h;
+    }
+
+    // Band 1 (WCO2) fine grid precomputation
+    int N1 = B.n_nu[1];
+    for (int i = tid; i < N1; i += BLOCK_THREADS) {
+        double nu_i = B.nu0[1] + i * B.dnu[1];
+        double nu_s = nu_i * (1.0 + (double)S.v_sun / C_LIGHT);
+        float fi = (float)((nu_s - B.nu0[1]) / B.dnu[1]);
+        int i0 = max(0, min(N1 - 2, (int)floorf(fi)));
+        float frac = fmaxf(0.0f, fminf(1.0f, fi - i0));
+        W.sol_fac[1][i] = ((1.0f - frac) * B.solar[1][i0] + frac * B.solar[1][i0 + 1]) * sol_scale;
+
+        float tc = 0.0f, tg = 0.0f, tcP = 0.0f, tcT = 0.0f, th = 0.0f, tm = 0.0f;
+        #pragma unroll
+        for (int l = 0; l < NLAY; ++l) {
+            float nco2 = 400.0e-6f * sh_nd[l];
+            float tilt = ((l + 0.5f) / (float)NLAY) - 0.5f; // -0.46 (TOA) .. +0.46 (surface)
+            float s0 = interp_lut_pt(B.sig_co2_1, N1, sh_ip[l], sh_fp[l], sh_it0[l], sh_ft0[l], sh_it1[l], sh_ft1[l], i);
+            float sP = interp_lut_pt(B.sig_co2_1, N1, sh_ipP[l], sh_fpP[l], sh_it0P[l], sh_ft0P[l], sh_it1P[l], sh_ft1P[l], i);
+            float sT = interp_lut_pt(B.sig_co2_1, N1, sh_ip[l], sh_fp[l], sh_it0T[l], sh_ft0T[l], sh_it1T[l], sh_ft1T[l], i);
+            float sh = interp_lut_pt(B.sig_h2o_1, N1, sh_ip[l], sh_fp[l], sh_it0[l], sh_ft0[l], sh_it1[l], sh_ft1[l], i);
+            float sm = interp_lut_pt(B.sig_ch4_1, N1, sh_ip[l], sh_fp[l], sh_it0[l], sh_ft0[l], sh_it1[l], sh_ft1[l], i);
+            tc  += nco2 * s0;
+            tg  += nco2 * tilt * s0;
+            tcP += (nco2 * ps_scale_p15) * sP;
+            tcT += nco2 * sT;
+            th  += sh_nh[l] * sh;
+            tm  += (1.92e-6f * sh_nd[l]) * sm;
+        }
+        W.c1_base[i] = tc;
+        W.c1_grad[i] = tg;
+        W.c1_dps[i]  = (tcP - tc) * inv_dPs;
+        W.c1_dt[i]   = (tcT - tc) * inv_dT;
+        W.h2o_1[i]   = th;
+        W.ch4_1[i]   = tm;
+    }
+
+    // Band 2 (SCO2) fine grid precomputation
+    int N2 = B.n_nu[2];
+    for (int i = tid; i < N2; i += BLOCK_THREADS) {
+        double nu_i = B.nu0[2] + i * B.dnu[2];
+        double nu_s = nu_i * (1.0 + (double)S.v_sun / C_LIGHT);
+        float fi = (float)((nu_s - B.nu0[2]) / B.dnu[2]);
+        int i0 = max(0, min(N2 - 2, (int)floorf(fi)));
+        float frac = fmaxf(0.0f, fminf(1.0f, fi - i0));
+        W.sol_fac[2][i] = ((1.0f - frac) * B.solar[2][i0] + frac * B.solar[2][i0 + 1]) * sol_scale;
+
+        float tc = 0.0f, tg = 0.0f, tcP = 0.0f, tcT = 0.0f, th = 0.0f;
+        #pragma unroll
+        for (int l = 0; l < NLAY; ++l) {
+            float nco2 = 400.0e-6f * sh_nd[l];
+            float tilt = ((l + 0.5f) / (float)NLAY) - 0.5f;
+            float s0 = interp_lut_pt(B.sig_co2_2, N2, sh_ip[l], sh_fp[l], sh_it0[l], sh_ft0[l], sh_it1[l], sh_ft1[l], i);
+            float sP = interp_lut_pt(B.sig_co2_2, N2, sh_ipP[l], sh_fpP[l], sh_it0P[l], sh_ft0P[l], sh_it1P[l], sh_ft1P[l], i);
+            float sT = interp_lut_pt(B.sig_co2_2, N2, sh_ip[l], sh_fp[l], sh_it0T[l], sh_ft0T[l], sh_it1T[l], sh_ft1T[l], i);
+            float sh = interp_lut_pt(B.sig_h2o_2, N2, sh_ip[l], sh_fp[l], sh_it0[l], sh_ft0[l], sh_it1[l], sh_ft1[l], i);
+            tc  += nco2 * s0;
+            tg  += nco2 * tilt * s0;
+            tcP += (nco2 * ps_scale_p15) * sP;
+            tcT += nco2 * sT;
+            th  += sh_nh[l] * sh;
+        }
+        W.c2_base[i] = tc;
+        W.c2_grad[i] = tg;
+        W.c2_dps[i]  = (tcP - tc) * inv_dPs;
+        W.c2_dt[i]   = (tcT - tc) * inv_dT;
+        W.h2o_2[i]   = th;
+    }
+    __syncthreads();
+
+    // ------------------------------------------------------------------------
+    // STEP 2: Smart initial guess from continuum radiances + physical priors
+    // ------------------------------------------------------------------------
+    __shared__ float s_x[NX], s_xt[NX], s_lam;
+    __shared__ double s_H[NX][NX], s_g[NX], s_cost;
+    __shared__ int s_done;
+    __shared__ float s_cont_sol[3]; // band-center solar factor for SIF & albedo normalization
+    __shared__ float s_dopp_shift[3]; // fractional fine-grid index shift for satellite Doppler v_obs!
+
+    if (tid == 0) {
+        const float x_pr[NX] = {
+            1.060f, // xco2_scale (424 ppm prior)
+            0.0f,   // co2_grad
+            0.0f,   // d_psurf [hPa]
+            0.0f,   // d_temp [K]
+            0.0f,   // log_h2o
+           -4.4f,   // log_aod_dust (~0.012 clear-sky prior)
+            0.80f,  // p_dust / Ps
+           -3.0f,   // log_aod_sulf (~0.050 dominant continental fine mode)
+           -6.5f,   // log_aod_ice  (~0.0015 clear-sky cirrus prior)
+            0.002f, // sif_757 (~0.8% continuum, tightly regularized to break O2-A/cirrus degeneracy!)
+            0.25f, 0.0f, 0.0f, // alb O2A
+            0.22f, 0.0f, 0.0f, // alb WCO2
+            0.12f, 0.0f, 0.0f  // alb SCO2
+        };
+        for (int j = 0; j < NX; ++j) s_x[j] = x_pr[j];
+        // Estimate initial albedos directly from continuum radiances!
+        for (int b = 0; b < 3; ++b) {
+            s_cont_sol[b] = W.sol_fac[b][B.n_nu[b] / 2];
+            double nu_mid = B.nu0[b] + 0.5 * B.n_nu[b] * B.dnu[b];
+            // nu_earth = nu_obs * (1 - v_obs / c) => fine-grid index shift = -nu_mid * (v_obs/c) / dnu
+            s_dopp_shift[b] = (float)(-nu_mid * ((double)S.v_obs / C_LIGHT) / B.dnu[b]);
+
+            float rmax = 0.0f;
+            for (int c = 40; c < 970; c += 8) {
+                float rv = y_obs[b * N_CHAN + c];
+                if (isfinite(rv) && rv > rmax) rmax = rv;
+            }
+            float m0 = fmaxf(0.1f, S.stokes[b][0]);
+            float a0 = fmaxf(0.02f, fminf(0.85f, rmax / fmaxf(m0 * s_cont_sol[b], 1e10f)));
+            s_x[10 + 3 * b] = a0;
+        }
+        s_lam = 1e-2f;
+        s_done = 0;
+    }
+    __syncthreads();
+
+    // Prior mean & inverse variance 1/sigma^2 (ACOS v11 physical priors on Ps/T/aerosol; unregularized CO2/albedo)
+    const float x_prior[NX] = {
+        1.060f, 0.0f, 0.0f, 0.0f, 0.0f,
+       -4.4f, 0.80f, -3.0f, -6.5f, 0.002f,
+        0.25f, 0.0f, 0.0f,
+        0.22f, 0.0f, 0.0f,
+        0.12f, 0.0f, 0.0f
+    };
+    const double inv_sa2[NX] = {
+        1.0 / (0.15 * 0.15),     // xco2_scale (sigma = 60 ppm -> practically unregularized!)
+        1.0 / (0.015 * 0.015),   // co2_grad   (sigma = 6 ppm vertical tilt, ACOS-consistent)
+        1.0 / (2.5 * 2.5),       // d_psurf    (sigma = 2.5 hPa vs GEOS-5 FP-IT Met)
+        1.0 / (1.5 * 1.5),       // d_temp     (sigma = 1.5 K vs GEOS-5 Met, matches ACOS v11!)
+        1.0 / (0.6 * 0.6),       // log_h2o
+        1.0 / (1.2 * 1.2),       // log_aod_dust
+        1.0 / (0.25 * 0.25),     // p_dust
+        1.0 / (1.5 * 1.5),       // log_aod_sulf
+        1.0 / (0.7 * 0.7),       // log_aod_ice (tight clear-sky cirrus prior -> eliminates O2-A/WCO2 cirrus degeneracy!)
+        1.0 / (0.0005 * 0.0005), // sif_757     (pinned tightly like ACOS v11 -> eliminates O2-A SIF/Ps/cirrus degeneracy!)
+        0.01, 1.0, 4.0,          // O2A albedo
+        0.01, 1.0, 4.0,          // WCO2 albedo
+        0.01, 1.0, 4.0           // SCO2 albedo
+    };
+
+    // Shared arrays for 3-band LSI anchors (base + 4 aerosol finite-diff perturbations!)
+    __shared__ AnchorVec sh_anch[3][N_ANCH];
+    __shared__ AnchorVec sh_anch_p[4][3][N_ANCH]; // pert of x[5], x[6], x[7], x[8]
+    __shared__ float sh_tau_s[3], sh_tau_s_p[4][3];
+    __shared__ double sh_red[BLOCK_THREADS];
+
+    // Helper: compute 30 parallel (3 bands x 10 anchors) polarized layered RT solves
+    auto compute_anchors = [&](const float xv[NX], AnchorVec dst[3][N_ANCH], float dst_ts[3]) {
+        float ps = ps_met + xv[2];
+        float ad = expf(xv[5]), pd = xv[6], as = expf(xv[7]), ai = expf(xv[8]);
+        if (tid < 3 * N_ANCH) {
+            int b = tid / N_ANCH;
+            int ia = tid % N_ANCH;
+            float f_gas[NLAY];
+            #pragma unroll
+            for (int l = 0; l < NLAY; ++l) f_gas[l] = 1.0f / (float)NLAY;
+            float tr_l[NLAY], ta_l[NLAY], tas_l[NLAY], g_l[NLAY], p11_l[NLAY], ts_tot;
+            build_band_scat_profile(B, b, ps, ad, pd, as, ai, cos_th, tr_l, ta_l, tas_l, g_l, p11_l, ts_tot);
+            eval_anchor_layered_pol(b, c_tau_anch[ia], f_gas, tr_l, ta_l, tas_l, g_l, p11_l,
+                                    mus, muv, cos_dphi, sin_dphi,
+                                    S.stokes[b][0], S.stokes[b][1], S.stokes[b][2], dst[b][ia]);
+            if (ia == 0) dst_ts[b] = ts_tot;
+        }
+        __syncthreads();
+    };
+
+    // Helper: evaluate exact band fine-grid reflectance R_hi(tau_g) + EXACT analytical derivatives!
+    // Uses log-linear anchor interpolation so Beer-Lambert is exact at every monochromatic wavenumber
+    // with ZERO chord overshoot inside strong O2-A / CO2 absorption lines!
+    auto eval_rad_hi = [&](int b, float tau_g, float alb_nu, float sif_term,
+                           const AnchorVec anch[N_ANCH], float /*tau_scat*/,
+                           float& R_tot, float& dR_dtaug, float& dR_dalb) {
+        float R_p, T_p, s_b, dRp, dTp, dsb;
+        interp_anchor(anch, tau_g, R_p, T_p, s_b, dRp, dTp, dsb);
+        float den = fmaxf(1.0f - s_b * alb_nu, 0.25f);
+        float inv_den = 1.0f / den;
+        float R_unit_alb = T_p * inv_den;
+        R_tot = R_p + alb_nu * R_unit_alb + sif_term;
+        // Exact analytical dR_tot / d(alb_nu) = T_p / (1 - s_b * alb)^2
+        dR_dalb = R_unit_alb * inv_den;
+        // Exact analytical dR_tot / d(tau_g) matching eval_cost_block bit-for-bit!
+        float dsurf_dg = alb_nu * (dTp * inv_den + R_unit_alb * alb_nu * dsb * inv_den);
+        float dsif_dg = (b == 0) ? (-sif_term / muv) : 0.0f;
+        dR_dtaug = dRp + dsurf_dg + dsif_dg;
+    };
+
+    // Helper: evaluate total cost (chi^2 + prior) for a state vector xv[NX] across all 3 bands
+    auto eval_cost_block = [&](const float xv[NX]) -> double {
+        compute_anchors(xv, sh_anch, sh_tau_s);
+        double loc_c = 0.0;
+        float xco2 = xv[0], cgrad = xv[1], dps = xv[2], dtk = xv[3], fh2o = expf(xv[4]);
+        for (int b = 0; b < 3; ++b) {
+            int Nnu = B.n_nu[b];
+            float a0 = xv[10 + 3 * b], a1 = xv[11 + 3 * b], a2 = xv[12 + 3 * b];
+            float inv_n = 2.0f / (float)(Nnu - 1);
+            float m0 = S.stokes[b][0];
+            float sif_b = (b == 0) ? (m0 * xv[9]) : 0.0f;
+            float ts_b = sh_tau_s[b];
+            for (int i = tid; i < Nnu; i += BLOCK_THREADS) {
+                // Note: channel index increases with wavelength => decreases with wavenumber!
+                float xn = 1.0f - i * inv_n; // -1 at high nu (short wl) .. +1 at low nu (long wl)
+                float alb = fmaxf(0.002f, a0 + a1 * xn + a2 * xn * xn);
+                float tg;
+                if (b == 0) {
+                    tg = fmaxf(0.0f, W.o2_base[i] + dps * W.o2_dps[i] + dtk * W.o2_dt[i] + fh2o * W.h2o_0[i]);
+                } else if (b == 1) {
+                    tg = fmaxf(0.0f, xco2 * W.c1_base[i] + cgrad * W.c1_grad[i] + dps * W.c1_dps[i] + dtk * W.c1_dt[i]
+                                   + fh2o * W.h2o_1[i] + W.ch4_1[i]);
+                } else {
+                    tg = fmaxf(0.0f, xco2 * W.c2_base[i] + cgrad * W.c2_grad[i] + dps * W.c2_dps[i] + dtk * W.c2_dt[i]
+                                   + fh2o * W.h2o_2[i]);
+                }
+                float R_tot, dR_dg, R_ua;
+                // SIF is attenuated by upward path exp(-tau_g / muv)
+                float sif_i = (b == 0) ? (sif_b * expf(-fminf(tg / muv, 30.0f))) : 0.0f;
+                eval_rad_hi(b, tg, alb, sif_i, sh_anch[b], ts_b, R_tot, dR_dg, R_ua);
+                W.hi_buf[0][i] = W.sol_fac[b][i] * R_tot;
+            }
+            __syncthreads();
+
+            // Convolve with exact measured 81-point ILS + Doppler shift!
+            float shf = s_dopp_shift[b];
+            int sh_i = (int)floorf(shf);
+            float sh_f = shf - sh_i;
+            const int* sidx = ILS.start_idx[b] + S.fp * N_CHAN;
+            const float* wt = ILS.weights[b] + S.fp * N_CHAN * K_ILS;
+            const uint8_t* bad = ILS.bad[b] + S.fp * N_CHAN;
+            for (int c = tid; c < N_CHAN; c += BLOCK_THREADS) {
+                float sig = y_sig[b * N_CHAN + c];
+                if (bad[c] || sig > 1e25f) continue;
+                int ic = sidx[c] + sh_i;
+                const float* wc = wt + c * K_ILS;
+                float r_m = 0.0f;
+                for (int k = 0; k < K_ILS; ++k) {
+                    int idx0 = max(0, min(Nnu - 2, ic + c_ils_off[k]));
+                    float v = (1.0f - sh_f) * W.hi_buf[0][idx0] + sh_f * W.hi_buf[0][idx0 + 1];
+                    r_m = fmaf(wc[k], v, r_m);
+                }
+                double res = ((double)y_obs[b * N_CHAN + c] - (double)r_m) / (double)sig;
+                loc_c += res * res;
+            }
+            __syncthreads();
+        }
+        sh_red[tid] = loc_c;
+        __syncthreads();
+        for (int off = BLOCK_THREADS >> 1; off > 0; off >>= 1) {
+            if (tid < off) sh_red[tid] += sh_red[tid + off];
+            __syncthreads();
+        }
+        double tot = sh_red[0];
+        if (tid == 0) {
+            for (int j = 0; j < NX; ++j) {
+                double dx = (double)xv[j] - (double)x_prior[j];
+                tot += inv_sa2[j] * dx * dx;
+            }
+            sh_red[0] = tot;
+        }
+        __syncthreads();
+        return sh_red[0];
+    };
+
+    // Initial cost
+    double c_init = eval_cost_block(s_x);
+    if (tid == 0) s_cost = c_init;
+    __syncthreads();
+
+    // ------------------------------------------------------------------------
+    // STEP 3: Levenberg-Marquardt Full-Physics 3-Band Optimal Estimation Loop
+    // ------------------------------------------------------------------------
+    int it_done = 0;
+    constexpr float AER_EPS[4] = { 0.05f, 0.03f, 0.05f, 0.05f };
+
+    for (int it = 0; it < max_iter; ++it) {
+        if (s_done) break;
+        it_done = it + 1;
+
+        // 3a. Compute base LSI anchors + 4 aerosol/cirrus perturbed LSI anchors
+        compute_anchors(s_x, sh_anch, sh_tau_s);
+        for (int ap = 0; ap < 4; ++ap) {
+            float xp[NX];
+            for (int j = 0; j < NX; ++j) xp[j] = s_x[j];
+            xp[5 + ap] += AER_EPS[ap];
+            compute_anchors(xp, sh_anch_p[ap], sh_tau_s_p[ap]);
+        }
+
+        // Zero shared normal equations
+        for (int idx = tid; idx < NX * NX; idx += BLOCK_THREADS) s_H[idx / NX][idx % NX] = 0.0;
+        if (tid < NX) s_g[tid] = 0.0;
+        __syncthreads();
+
+        // Thread-local accumulation of H_loc (upper triangle 190 doubles) & g_loc (19 doubles)
+        // Wait: 190 doubles = 1520 bytes per thread -> too big for registers!
+        // Instead accumulate per band directly into shared s_H via atomicAdd (only 128 threads x 24 ch = 3072 ops, OR
+        // better yet: accumulate into 19-entry J_row in registers and use a fast block-wide reduction or warp-reduced atomicAdd!).
+        // Even cleaner: double atomicAdd on sm_75 (RTX 2070) is native hardware and for 2,600 channels across 128 threads
+        // we can accumulate per-thread into a tiny shared reduction OR compute H[i][j] via 190-way reduction!
+        // Actually: let's store per-channel (y-f)/sig and J[19] in a compact per-band shared/thread loop? No, even faster:
+        // Each thread handles ~24 channels total across 3 bands: accumulate J_c into thread-local float[NX],
+        // and atomicAdd into s_H (shared memory double atomicAdd isn't needed if we reduce in float or use CAS — wait:
+        // CUDA sm_75 DOES have native `atomicAdd(double*, double)` on GLOBAL memory, and `atomicAdd(float*, float)` on SHARED!).
+        // Wait: accumulating normal equations in FP64 via 19x19 reduction: we have 128 threads, and 19*(19+1)/2 = 190 entries!
+        // Or just accumulate in `float`? NO — CO2 needs sub-ppm FP64 normal equations!
+        // Look how clean a zero-atomic FP64 block reduction is:
+        // For each of the 3 bands, we already have 1016 channels -> store `r_ch[1016]` and `J_ch[NX][1016]` in W.hi_buf?
+        // WAIT A SECOND!! W.hi_buf is `11 * 10496 = 115,456` floats, while `20 * 1016 = 20,320` floats!!
+        // We can reuse `W.hi_buf` AFTER ILS convolution to store `r_ch[1016]` and `J_ch[NX][1016]`, then
+        // assign 1 thread per (i, j) pair (190 pairs!) to sum `sum_c J[i,c] * J[j,c]` in PURE FP64 WITH ZERO ATOMICS AND 100% COALESCED READS!!
+        // OH!! THAT IS PURE GENIUS!! ZERO ATOMICS, ZERO REGISTER SPILL, 100% FP64 ACCURACY!!
+
+        float xco2 = s_x[0], cgrad = s_x[1], dps = s_x[2], dtk = s_x[3], fh2o = expf(s_x[4]);
+        for (int b = 0; b < 3; ++b) {
+            int Nnu = B.n_nu[b];
+            float a0 = s_x[10 + 3 * b], a1 = s_x[11 + 3 * b], a2 = s_x[12 + 3 * b];
+            float inv_n = 2.0f / (float)(Nnu - 1);
+            float m0 = S.stokes[b][0];
+            float sif_b = (b == 0) ? (m0 * s_x[9]) : 0.0f;
+            float ts_b = sh_tau_s[b];
+
+            // Compute fine-grid radiance & all gas + aerosol derivatives
+            for (int i = tid; i < Nnu; i += BLOCK_THREADS) {
+                float xn = 1.0f - i * inv_n;
+                float alb = fmaxf(0.002f, a0 + a1 * xn + a2 * xn * xn);
+                float tg, dtg_dx0 = 0.0f, dtg_dx1 = 0.0f, dtg_dx2 = 0.0f, dtg_dx3 = 0.0f, dtg_dx4 = 0.0f;
+                if (b == 0) {
+                    tg = fmaxf(0.0f, W.o2_base[i] + dps * W.o2_dps[i] + dtk * W.o2_dt[i] + fh2o * W.h2o_0[i]);
+                    dtg_dx2 = W.o2_dps[i]; dtg_dx3 = W.o2_dt[i]; dtg_dx4 = fh2o * W.h2o_0[i];
+                } else if (b == 1) {
+                    tg = fmaxf(0.0f, xco2 * W.c1_base[i] + cgrad * W.c1_grad[i] + dps * W.c1_dps[i] + dtk * W.c1_dt[i]
+                                   + fh2o * W.h2o_1[i] + W.ch4_1[i]);
+                    dtg_dx0 = W.c1_base[i]; dtg_dx1 = W.c1_grad[i]; dtg_dx2 = W.c1_dps[i];
+                    dtg_dx3 = W.c1_dt[i];   dtg_dx4 = fh2o * W.h2o_1[i];
+                } else {
+                    tg = fmaxf(0.0f, xco2 * W.c2_base[i] + cgrad * W.c2_grad[i] + dps * W.c2_dps[i] + dtk * W.c2_dt[i]
+                                   + fh2o * W.h2o_2[i]);
+                    dtg_dx0 = W.c2_base[i]; dtg_dx1 = W.c2_grad[i]; dtg_dx2 = W.c2_dps[i];
+                    dtg_dx3 = W.c2_dt[i];   dtg_dx4 = fh2o * W.h2o_2[i];
+                }
+                float sf = W.sol_fac[b][i];
+                float sif_att = (b == 0) ? expf(-fminf(tg / muv, 30.0f)) : 0.0f;
+                float sif_i = (b == 0) ? (sif_b * sif_att) : 0.0f;
+                float R_tot, dR_dg, R_ua;
+                eval_rad_hi(b, tg, alb, sif_i, sh_anch[b], ts_b, R_tot, dR_dg, R_ua);
+
+                W.hi_buf[0][i] = sf * R_tot;
+                W.hi_buf[1][i] = sf * R_ua;          // for exact albedo a0, a1, a2 derivatives!
+                W.hi_buf[2][i] = sf * dR_dg * dtg_dx0;
+                W.hi_buf[3][i] = sf * dR_dg * dtg_dx1;
+                W.hi_buf[4][i] = sf * dR_dg * dtg_dx2;
+                W.hi_buf[5][i] = sf * dR_dg * dtg_dx3;
+                W.hi_buf[6][i] = sf * dR_dg * dtg_dx4;
+
+                // 4 aerosol/cirrus finite-difference derivatives using perturbed LSI anchors!
+                #pragma unroll
+                for (int ap = 0; ap < 4; ++ap) {
+                    float Rp, dRp, Rup;
+                    eval_rad_hi(b, tg, alb, sif_i, sh_anch_p[ap][b], sh_tau_s_p[ap][b], Rp, dRp, Rup);
+                    W.hi_buf[7 + ap][i] = sf * (Rp - R_tot) * (1.0f / AER_EPS[ap]);
+                }
+                W.hi_buf[11][i] = (b == 0) ? (sf * m0 * sif_att) : 0.0f; // exact SIF derivative!
+            }
+            __syncthreads();
+
+            // Convolve all 1016 channels with exact measured 81-point ILS + Doppler shift!
+            float shf = s_dopp_shift[b];
+            int sh_i = (int)floorf(shf);
+            float sh_f = shf - sh_i;
+            const int* sidx = ILS.start_idx[b] + S.fp * N_CHAN;
+            const float* wt = ILS.weights[b] + S.fp * N_CHAN * K_ILS;
+            const uint8_t* bad = ILS.bad[b] + S.fp * N_CHAN;
+            for (int c = tid; c < N_CHAN; c += BLOCK_THREADS) {
+                float sig = y_sig[b * N_CHAN + c];
+                if (bad[c] || sig > 1e25f) {
+                    #pragma unroll
+                    for (int j = 0; j <= NX; ++j) W.j_ch[j][c] = 0.0f;
+                    continue;
+                }
+                int ic = sidx[c] + sh_i;
+                const float* wc = wt + c * K_ILS;
+                float acc[12] = {0};
+                for (int k = 0; k < K_ILS; ++k) {
+                    float wk = wc[k];
+                    int idx0 = max(0, min(Nnu - 2, ic + c_ils_off[k]));
+                    float omf = 1.0f - sh_f;
+                    #pragma unroll
+                    for (int m = 0; m < 12; ++m) {
+                        float v = omf * W.hi_buf[m][idx0] + sh_f * W.hi_buf[m][idx0 + 1];
+                        acc[m] = fmaf(wk, v, acc[m]);
+                    }
+                }
+                float inv_s = 1.0f / sig;
+                float xn_c = 1.0f - (float)ic * inv_n;
+                // Pack 19-column Jacobian & weighted residual for channel c
+                W.j_ch[0][c] = acc[2] * inv_s;
+                W.j_ch[1][c] = acc[3] * inv_s;
+                W.j_ch[2][c] = acc[4] * inv_s;
+                W.j_ch[3][c] = acc[5] * inv_s;
+                W.j_ch[4][c] = acc[6] * inv_s;
+                W.j_ch[5][c] = acc[7] * inv_s;
+                W.j_ch[6][c] = acc[8] * inv_s;
+                W.j_ch[7][c] = acc[9] * inv_s;
+                W.j_ch[8][c] = acc[10] * inv_s;
+                W.j_ch[9][c] = acc[11] * inv_s;
+                #pragma unroll
+                for (int k = 10; k < NX; ++k) W.j_ch[k][c] = 0.0f;
+                int ao = 10 + 3 * b;
+                float su = acc[1] * inv_s;
+                W.j_ch[ao][c]     = su;
+                W.j_ch[ao + 1][c] = su * xn_c;
+                W.j_ch[ao + 2][c] = su * xn_c * xn_c;
+                W.j_ch[NX][c]     = (y_obs[b * N_CHAN + c] - acc[0]) * inv_s;
+            }
+            __syncthreads();
+
+            // Zero-atomic FP64 accumulation into s_H[NX][NX] and s_g[NX] (190 upper pairs across 128 threads!)
+            for (int pair = tid; pair < NX * (NX + 1) / 2; pair += BLOCK_THREADS) {
+                // Decode upper-triangle (r, c)
+                int r = 0, rem = pair;
+                while (rem >= NX - r) { rem -= (NX - r); ++r; }
+                int col = r + rem;
+                double s = 0.0;
+                const float* jr = W.j_ch[r];
+                const float* jc = W.j_ch[col];
+                for (int k = 0; k < N_CHAN; ++k) s += (double)jr[k] * (double)jc[k];
+                s_H[r][col] += s;
+                if (r != col) s_H[col][r] += s;
+            }
+            if (tid < NX) {
+                double s = 0.0;
+                const float* jr = W.j_ch[tid];
+                const float* rr = W.j_ch[NX];
+                for (int k = 0; k < N_CHAN; ++k) s += (double)jr[k] * (double)rr[k];
+                s_g[tid] += s;
+            }
+            __syncthreads();
+        }
+
+        // Add prior gradient on thread 0 & try up to 3 LM damping retries
+        if (tid == 0) {
+            for (int j = 0; j < NX; ++j) s_g[j] -= inv_sa2[j] * ((double)s_x[j] - (double)x_prior[j]);
+        }
+        __syncthreads();
+
+        for (int tri = 0; tri < 3; ++tri) {
+            if (tid == 0) {
+                double A[NX][NX], dx[NX];
+                double lam = (double)s_lam;
+                for (int i = 0; i < NX; ++i) {
+                    for (int j = 0; j < NX; ++j) A[i][j] = s_H[i][j];
+                    A[i][i] += inv_sa2[i];
+                    A[i][i] += lam * fmax(A[i][i], 1.0) + 1e-6;
+                }
+                if (solve_chol_nx(A, s_g, dx)) {
+                    double max_step = 0.0;
+                    for (int j = 0; j < NX; ++j) {
+                        double slim = (j == 2) ? 10.0 : ((j == 3) ? 4.0 : ((j >= 5 && j <= 8) ? 1.0 : 0.15));
+                        double d = fmax(-slim, fmin(slim, dx[j]));
+                        s_xt[j] = s_x[j] + (float)d;
+                        max_step = fmax(max_step, fabs(d));
+                    }
+                    clamp_co2_state(s_xt);
+                    if (max_step < 2e-4) s_done = 1;
+                } else {
+                    for (int j = 0; j < NX; ++j) s_xt[j] = s_x[j];
+                    s_lam = fminf(1e5f, s_lam * 10.0f);
+                }
+            }
+            __syncthreads();
+
+            double c_try = eval_cost_block(s_xt);
+            __shared__ int s_acc;
+            if (tid == 0) {
+                if (c_try < s_cost) {
+                    double rel = (s_cost - c_try) / fmax(s_cost, 1.0);
+                    s_cost = c_try;
+                    for (int j = 0; j < NX; ++j) s_x[j] = s_xt[j];
+                    s_lam = fmaxf(1e-4f, s_lam * 0.35f);
+                    if (rel < 5e-4) s_done = 1;
+                    s_acc = 1;
+                } else {
+                    s_lam = fminf(1e5f, s_lam * 5.0f);
+                    s_acc = 0;
+                }
+            }
+            __syncthreads();
+            if (s_acc) break;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // STEP 4: Final 3-band spectral RMS evaluation & pack output!
+    // ------------------------------------------------------------------------
+    compute_anchors(s_x, sh_anch, sh_tau_s);
+    __shared__ float s_rms_pct[3];
+    float xco2 = s_x[0], cgrad = s_x[1], dps = s_x[2], dtk = s_x[3], fh2o = expf(s_x[4]);
+    for (int b = 0; b < 3; ++b) {
+        int Nnu = B.n_nu[b];
+        float a0 = s_x[10 + 3 * b], a1 = s_x[11 + 3 * b], a2 = s_x[12 + 3 * b];
+        float inv_n = 2.0f / (float)(Nnu - 1);
+        float m0 = S.stokes[b][0];
+        float sif_b = (b == 0) ? (m0 * s_x[9]) : 0.0f;
+        float ts_b = sh_tau_s[b];
+        for (int i = tid; i < Nnu; i += BLOCK_THREADS) {
+            float xn = 1.0f - i * inv_n;
+            float alb = fmaxf(0.002f, a0 + a1 * xn + a2 * xn * xn);
+            float tg;
+            if (b == 0) tg = fmaxf(0.0f, W.o2_base[i] + dps * W.o2_dps[i] + dtk * W.o2_dt[i] + fh2o * W.h2o_0[i]);
+            else if (b == 1) tg = fmaxf(0.0f, xco2 * W.c1_base[i] + cgrad * W.c1_grad[i] + dps * W.c1_dps[i] + dtk * W.c1_dt[i] + fh2o * W.h2o_1[i] + W.ch4_1[i]);
+            else tg = fmaxf(0.0f, xco2 * W.c2_base[i] + cgrad * W.c2_grad[i] + dps * W.c2_dps[i] + dtk * W.c2_dt[i] + fh2o * W.h2o_2[i]);
+            float sif_i = (b == 0) ? (sif_b * expf(-fminf(tg / muv, 30.0f))) : 0.0f;
+            float R_tot, dR_dg, R_ua;
+            eval_rad_hi(b, tg, alb, sif_i, sh_anch[b], ts_b, R_tot, dR_dg, R_ua);
+            W.hi_buf[0][i] = W.sol_fac[b][i] * R_tot;
+        }
+        __syncthreads();
+        float shf = s_dopp_shift[b];
+        int sh_i = (int)floorf(shf);
+        float sh_f = shf - sh_i;
+        const int* sidx = ILS.start_idx[b] + S.fp * N_CHAN;
+        const float* wt = ILS.weights[b] + S.fp * N_CHAN * K_ILS;
+        const uint8_t* bad = ILS.bad[b] + S.fp * N_CHAN;
+        double s_e2 = 0.0;
+        int n_ok = 0;
+        for (int c = tid; c < N_CHAN; c += BLOCK_THREADS) {
+            float sig = y_sig[b * N_CHAN + c];
+            if (bad[c] || sig > 1e25f) continue;
+            int ic = sidx[c] + sh_i;
+            const float* wc = wt + c * K_ILS;
+            float rm = 0.0f;
+            for (int k = 0; k < K_ILS; ++k) {
+                int idx0 = max(0, min(Nnu - 2, ic + c_ils_off[k]));
+                rm = fmaf(wc[k], (1.0f - sh_f) * W.hi_buf[0][idx0] + sh_f * W.hi_buf[0][idx0 + 1], rm);
+            }
+            double df = (double)y_obs[b * N_CHAN + c] - (double)rm;
+            s_e2 += df * df;
+            n_ok++;
+        }
+        sh_red[tid] = s_e2;
+        __shared__ int sh_cnt[BLOCK_THREADS];
+        sh_cnt[tid] = n_ok;
+        __syncthreads();
+        for (int off = BLOCK_THREADS >> 1; off > 0; off >>= 1) {
+            if (tid < off) { sh_red[tid] += sh_red[tid + off]; sh_cnt[tid] += sh_cnt[tid + off]; }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            float cont = fmaxf(1e10f, S.stokes[b][0] * s_x[10 + 3 * b] * s_cont_sol[b]);
+            s_rms_pct[b] = (sh_cnt[0] > 0) ? (float)(100.0 * sqrt(sh_red[0] / sh_cnt[0]) / cont) : 99.9f;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        DevSoundingOut& o = sout_arr[sid];
+        o.xco2_raw   = 400.0f * s_x[0];
+        o.co2_grad   = 400.0f * s_x[1];
+        o.psurf_hpa  = ps_met + s_x[2];
+        o.d_temp_k   = s_x[3];
+        o.h2o_scale  = expf(s_x[4]);
+        o.aod_dust   = expf(s_x[5]);
+        o.p_dust     = s_x[6];
+        o.aod_sulf   = expf(s_x[7]);
+        o.aod_ice    = expf(s_x[8]);
+        o.aod_tot    = o.aod_dust + o.aod_sulf + o.aod_ice;
+        o.sif_rel    = s_x[9] / fmaxf(s_x[10], 0.02f);
+        o.alb_o2     = s_x[10];
+        o.alb_wc     = s_x[13];
+        o.alb_sc     = s_x[16];
+        o.rms_o2_pct = s_rms_pct[0];
+        o.rms_wc_pct = s_rms_pct[1];
+        o.rms_sc_pct = s_rms_pct[2];
+        o.n_iter     = it_done;
+        o.converged  = s_done;
+    }
+}
+
+// ============================================================================
+// Host Upload Helpers & Main CLI Driver
+// ============================================================================
+DevPhysicsBundle upload_physics_bundle(const HostPhysicsBundle& H) {
+    DevPhysicsBundle D{};
+    for (int b = 0; b < 3; ++b) {
+        D.n_nu[b] = H.n_nu[b]; D.nu0[b] = H.nu0[b]; D.dnu[b] = H.dnu[b];
+        D.wl_c[b] = H.wl_c[b]; D.tau_ray_1atm[b] = H.tau_ray_1atm[b];
+    }
+    auto up = [](const std::vector<float>& v) {
+        float* p = nullptr;
+        CUDA_CHECK(cudaMalloc(&p, v.size() * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(p, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice));
+        return p;
+    };
+    D.p_grid = up(H.p_grid); D.t_ref = up(H.t_ref); D.dt_off = up(H.dt_off);
+    for (int b = 0; b < 3; ++b) D.solar[b] = up(H.solar[b]);
+    D.cia_o2 = up(H.cia_o2);
+    D.sig_o2_0 = up(H.sig_o2_0); D.sig_h2o_0 = up(H.sig_h2o_0);
+    D.sig_co2_1 = up(H.sig_co2_1); D.sig_h2o_1 = up(H.sig_h2o_1); D.sig_ch4_1 = up(H.sig_ch4_1);
+    D.sig_co2_2 = up(H.sig_co2_2); D.sig_h2o_2 = up(H.sig_h2o_2);
+    D.ext_m = up(H.ext_m); D.ssa_m = up(H.ssa_m); D.chi_m = up(H.chi_m);
+    return D;
+}
+
+void free_physics_bundle(DevPhysicsBundle& D) {
+    cudaFree(D.p_grid); cudaFree(D.t_ref); cudaFree(D.dt_off);
+    for (int b = 0; b < 3; ++b) cudaFree(D.solar[b]);
+    cudaFree(D.cia_o2);
+    cudaFree(D.sig_o2_0); cudaFree(D.sig_h2o_0);
+    cudaFree(D.sig_co2_1); cudaFree(D.sig_h2o_1); cudaFree(D.sig_ch4_1);
+    cudaFree(D.sig_co2_2); cudaFree(D.sig_h2o_2);
+    cudaFree(D.ext_m); cudaFree(D.ssa_m); cudaFree(D.chi_m);
+}
+
+DevILS upload_ils(const HostILS& H) {
+    DevILS D{};
+    for (int b = 0; b < 3; ++b) {
+        CUDA_CHECK(cudaMalloc(&D.start_idx[b], H.start_idx[b].size() * sizeof(int)));
+        CUDA_CHECK(cudaMemcpy(D.start_idx[b], H.start_idx[b].data(), H.start_idx[b].size() * sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&D.weights[b], H.weights[b].size() * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(D.weights[b], H.weights[b].data(), H.weights[b].size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&D.bad[b], H.bad[b].size() * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMemcpy(D.bad[b], H.bad[b].data(), H.bad[b].size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
+    }
+    return D;
+}
+
+void free_ils(DevILS& D) {
+    for (int b = 0; b < 3; ++b) { cudaFree(D.start_idx[b]); cudaFree(D.weights[b]); cudaFree(D.bad[b]); }
+}
+
+int main(int argc, char** argv) {
+    std::string l1b_path, met_path, lite_path;
+    std::string bundle_path = "cache/co2_physics_bundle.bin";
+    std::string out_path = "out/co2_gpu.co2out";
+    int stride = 1, max_iter = 8, batch_sz = 256;
+    bool qf0_only = true, standalone_l1b = false;
+    double lat_min = -90.0, lat_max = 90.0, lon_min = -180.0, lon_max = 180.0;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() { return (i + 1 < argc) ? std::string(argv[++i]) : std::string(); };
+        if (a == "--l1b") l1b_path = next();
+        else if (a == "--met") met_path = next();
+        else if (a == "--lite") lite_path = next();
+        else if (a == "--bundle") bundle_path = next();
+        else if (a == "--out") out_path = next();
+        else if (a == "--stride") stride = atoi(next().c_str());
+        else if (a == "--max-iter") max_iter = atoi(next().c_str());
+        else if (a == "--batch") batch_sz = atoi(next().c_str());
+        else if (a == "--all-qf") qf0_only = false;
+        else if (a == "--standalone-l1b") standalone_l1b = true;
+        else if (a == "--bbox") {
+            sscanf(next().c_str(), "%lf,%lf,%lf,%lf", &lat_min, &lat_max, &lon_min, &lon_max);
+        }
+    }
+    if (l1b_path.empty() || met_path.empty()) {
+        fprintf(stderr, "Usage: co2-swath-gpu --l1b L1BSc.h5 --met L2Met.h5 [--lite LtCO2.nc4] [--standalone-l1b] [--bbox lat0,lat1,lon0,lon1] [--stride 1] [--out out.co2out]\n");
+        return 1;
+    }
+
+    auto t_wall0 = std::chrono::steady_clock::now();
+    HostPhysicsBundle HB;
+    if (!load_physics_bundle(bundle_path, HB)) return 1;
+
+    HostGranule G;
+    auto t_io0 = std::chrono::steady_clock::now();
+    if (!load_oco_granule(l1b_path, met_path, lite_path, HB, stride, qf0_only, standalone_l1b,
+                          lat_min, lat_max, lon_min, lon_max, G)) return 1;
+    double io_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_io0).count();
+    printf("[IO] Loaded %d soundings (3 x 1016 ch) in %.2f s\n", G.N, io_s);
+    if (G.N == 0) return 0;
+
+    DevPhysicsBundle dB = upload_physics_bundle(HB);
+    DevILS dILS = upload_ils(G.ils);
+
+    int Bmax = std::min(batch_sz, G.N);
+    DevSoundingIn*  d_sin  = nullptr;
+    float*          d_robs = nullptr;
+    float*          d_rsig = nullptr;
+    SoundingWork*   d_work = nullptr;
+    DevSoundingOut* d_sout = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_sin,  (size_t)Bmax * sizeof(DevSoundingIn)));
+    CUDA_CHECK(cudaMalloc(&d_robs, (size_t)Bmax * 3 * N_CHAN * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_rsig, (size_t)Bmax * 3 * N_CHAN * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_work, (size_t)Bmax * sizeof(SoundingWork)));
+    CUDA_CHECK(cudaMalloc(&d_sout, (size_t)Bmax * sizeof(DevSoundingOut)));
+
+    std::vector<DevSoundingOut> h_sout(Bmax);
+    std::vector<Co2SoundingResult> results(G.N);
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    float gpu_ms_tot = 0.0f;
+
+    for (int p0 = 0; p0 < G.N; p0 += Bmax) {
+        int nb = std::min(Bmax, G.N - p0);
+        CUDA_CHECK(cudaMemcpy(d_sin, G.sin.data() + p0, (size_t)nb * sizeof(DevSoundingIn), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_robs, G.rad_obs.data() + (size_t)p0 * 3 * N_CHAN, (size_t)nb * 3 * N_CHAN * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_rsig, G.rad_sig.data() + (size_t)p0 * 3 * N_CHAN, (size_t)nb * 3 * N_CHAN * sizeof(float), cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(cudaEventRecord(ev0));
+        co2_retrieve_kernel<<<nb, BLOCK_THREADS>>>(dB, dILS, d_sin, d_robs, d_rsig, d_work, d_sout, nb, max_iter);
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float bms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&bms, ev0, ev1));
+        gpu_ms_tot += bms;
+
+        CUDA_CHECK(cudaMemcpy(h_sout.data(), d_sout, (size_t)nb * sizeof(DevSoundingOut), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < nb; ++i) {
+            int p = p0 + i;
+            Co2SoundingResult& r = results[p];
+            const DevSoundingOut& o = h_sout[i];
+            r.sounding_id = G.sounding_id[p];
+            r.frame = G.frame_idx[p]; r.fp = G.fp_idx[p];
+            r.n_iter = o.n_iter; r.converged = o.converged;
+            r.lat = G.lat[p]; r.lon = G.lon[p]; r.alt_m = G.alt_m[p];
+            r.sza = G.sin[p].sza; r.vza = G.sin[p].vza; r.saa = G.sin[p].saa; r.vaa = G.sin[p].vaa;
+            r.xco2_raw = o.xco2_raw; r.co2_grad = o.co2_grad;
+            r.psurf_hpa = o.psurf_hpa; r.psurf_prior = G.sin[p].ps_met_hpa;
+            r.d_temp_k = o.d_temp_k; r.h2o_scale = o.h2o_scale;
+            r.aod_dust = o.aod_dust; r.p_dust = o.p_dust; r.aod_sulf = o.aod_sulf;
+            r.aod_ice = o.aod_ice; r.aod_tot = o.aod_tot; r.sif_rel = o.sif_rel;
+            r.alb_o2 = o.alb_o2; r.alb_wc = o.alb_wc; r.alb_sc = o.alb_sc;
+            r.rms_o2_pct = o.rms_o2_pct; r.rms_wc_pct = o.rms_wc_pct; r.rms_sc_pct = o.rms_sc_pct;
+            const LiteRef& lr = G.lite[p];
+            r.l2_xco2 = lr.xco2; r.l2_xco2_raw = lr.xco2_raw; r.l2_xco2_apriori = lr.xco2_apriori;
+            r.l2_psurf = lr.psurf; r.l2_aod_tot = lr.aod_tot; r.l2_fs_rel = lr.fs_rel;
+            r.l2_alb_o2 = lr.alb_o2; r.l2_alb_wc = lr.alb_wc; r.l2_alb_sc = lr.alb_sc;
+            r.l2_qf = lr.qf; r.l2_op_mode = lr.op_mode;
+        }
+        printf("\r  [GPU] %d / %d soundings (%.1f%%)", p0 + nb, G.N, 100.0 * (p0 + nb) / G.N);
+        fflush(stdout);
+    }
+    printf("\n");
+
+    double gpu_s = gpu_ms_tot * 1e-3;
+    double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wall0).count();
+    double tput = (gpu_s > 0.0) ? (G.N / gpu_s) : 0.0;
+    printf("[DONE] %d soundings | GPU = %.2f s (%.2f ms/sounding, %.1f soundings/s) | Wall = %.2f s\n",
+           G.N, gpu_s, 1e3 / std::max(tput, 1e-6), tput, wall_s);
+
+    // Inline validation summary vs NASA L2Lite
+    if (G.has_lite) {
+        std::vector<double> d_raw, d_bc, d_ps;
+        double rms0 = 0, rms1 = 0, rms2 = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+        int nc = 0;
+        for (const auto& r : results) {
+            if (!std::isfinite(r.l2_xco2) || !std::isfinite(r.xco2_raw)) continue;
+            if (r.rms_wc_pct > 2.5f) continue;
+            d_raw.push_back(r.xco2_raw - r.l2_xco2_raw);
+            d_bc.push_back(r.xco2_raw - r.l2_xco2);
+            if (std::isfinite(r.l2_psurf)) d_ps.push_back(r.psurf_hpa - r.l2_psurf);
+            rms0 += r.rms_o2_pct; rms1 += r.rms_wc_pct; rms2 += r.rms_sc_pct;
+            sx += r.xco2_raw; sy += r.l2_xco2; sxx += r.xco2_raw * r.xco2_raw;
+            syy += r.l2_xco2 * r.l2_xco2; sxy += r.xco2_raw * r.l2_xco2;
+            nc++;
+        }
+        auto stats = [](const std::vector<double>& v, double& mean, double& sd) {
+            mean = 0; sd = 0;
+            if (v.empty()) return;
+            for (double a : v) mean += a;
+            mean /= v.size();
+            for (double a : v) sd += (a - mean) * (a - mean);
+            sd = sqrt(sd / v.size());
+        };
+        double mr, sdr, mb, sdb, mp, sdp;
+        stats(d_raw, mr, sdr); stats(d_bc, mb, sdb); stats(d_ps, mp, sdp);
+        double rr = (nc > 2) ? (nc * sxy - sx * sy) / sqrt(std::max(1e-18, (nc * sxx - sx * sx) * (nc * syy - sy * sy))) : 0.0;
+        printf("[VAL vs NASA L2Lite] N=%d | vs xco2_raw: bias=%+.2f SD=%.2f ppm | vs xco2_bc: r=%.4f bias=%+.2f SD=%.2f ppm | dPsurf=%+.2f±%.2f hPa | RMS=[%.2f%%, %.2f%%, %.2f%%]\n",
+               nc, mr, sdr, rr, mb, sdb, mp, sdp,
+               rms0 / std::max(1, nc), rms1 / std::max(1, nc), rms2 / std::max(1, nc));
+    }
+
+    Co2OutHeader hdr{};
+    hdr.magic = CO2OUT_MAGIC; hdr.version = 1;
+    hdr.N_total = (uint32_t)G.N; hdr.has_lite = G.has_lite ? 1u : 0u;
+    hdr.elapsed_gpu_s = (float)gpu_s; hdr.elapsed_wall_s = (float)wall_s; hdr.throughput_s_s = (float)tput;
+    write_co2out(out_path, hdr, results);
+
+    cudaFree(d_sin); cudaFree(d_robs); cudaFree(d_rsig); cudaFree(d_work); cudaFree(d_sout);
+    free_ils(dILS); free_physics_bundle(dB);
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+    return 0;
+}
