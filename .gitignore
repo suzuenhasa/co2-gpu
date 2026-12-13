@@ -1,7 +1,7 @@
-data/
-cache/
-out/
-bin/
+/data/
+/cache/
+/out/
+/bin/
 __pycache__/
 *.pyc
 *.co2out
