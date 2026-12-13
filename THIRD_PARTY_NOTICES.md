@@ -21,12 +21,22 @@ repository and are downloaded directly from their respective public archives.
   - Wennberg, P. O., et al. (2022). TCCON data from Lamont (US), Release GGG2020.R0. CaltechDATA.
   - Wennberg, P. O., et al. (2022). TCCON data from Park Falls (US), Release GGG2020.R1. CaltechDATA.
 
-## 3. HITRAN2020 Line Lists & HITRAN2024 Collision-Induced Absorption (CIA)
-- **Data used:** Molecular line parameters (`O2`, `CO2`, `H2O`, `CH4`) from HITRAN2020
-  (Gordon et al., 2022, *J. Quant. Spectrosc. Radiat. Transf.*, 277, 107949) and
-  `O2-air_2024.cia` from HITRAN2024 (`https://hitran.org/`).
+## 3. NASA OCO-2 ABSCO v5.2 Absorption Coefficient Tables
+- **Product used:** `OCO2_L2_ABSCO` v5.2 (`o2_v52.hdf`, `co2_v52.hdf`, `h2o_v52.hdf`),
+  containing Speed-Dependent Voigt + line-mixing cross-sections and `O2-air` collision-induced absorption.
+- **Source:** NASA GES DISC (`https://disc.gsfc.nasa.gov/datasets/OCO2_L2_ABSCO_5.2/summary`).
+- **Citations:**
+  - Payne, V. H., et al. (2020). Absorption coefficient (ABSCO) tables for the Orbiting Carbon Observatory:
+    version 5.1, *J. Quant. Spectrosc. Radiat. Transf.*, 255, 107217.
+  - Drouin, B. J., et al. (2017). Multispectrum analysis of the oxygen A-band,
+    *J. Quant. Spectrosc. Radiat. Transf.*, 186, 118–138.
 
-## 4. TSIS-1 Hybrid Solar Reference Spectrum (HSRS)
+## 4. HITRAN2020 Line Lists & HITRAN2024 Collision-Induced Absorption (CIA)
+- **Data used:** Molecular line parameters (`CH4` in WCO₂ for ABSCO v5.2 runs, and full `O2`/`CO2`/`H2O`/`CH4`
+  fallback tables) from HITRAN2020 (Gordon et al., 2022, *J. Quant. Spectrosc. Radiat. Transf.*, 277, 107949)
+  and `O2-air_2024.cia` from HITRAN2024 (`https://hitran.org/`).
+
+## 5. TSIS-1 Hybrid Solar Reference Spectrum (HSRS)
 - **Data used:** LASP TSIS-1 HSRS native 0.001 nm solar irradiance spectrum
   (Coddington et al., 2021, *Geophys. Res. Lett.*, 48, e2020GL091709).
 - **Source:** Laboratory for Atmospheric and Space Physics (LASP), University of Colorado Boulder.

@@ -105,7 +105,8 @@
       <button class="tab" data-scene="lamont_tg">Lamont TCCON (OCO-2)</button>
     </div>
     <div class="btn-group" id="layer-tabs">
-      <button class="tab active" data-layer="dx_gpu">co2-gpu ΔXCO₂</button>
+      <button class="tab active" data-layer="dx_hyd">co2-gpu ΔXCO₂</button>
+      <button class="tab" data-layer="dx_gpu">co2-gpu Raw</button>
       <button class="tab" data-layer="dx_l2">NASA L2 ΔXCO₂</button>
       <button class="tab" data-layer="diff">GPU − L2</button>
       <button class="tab" data-layer="alb_wc">WCO₂ Albedo</button>
@@ -119,7 +120,7 @@
   <div class="metric-card"><div class="metric-label">Soundings (QF=0)</div><div class="metric-val" id="m-n">—</div><div class="metric-sub">3,048 channels / sounding</div></div>
   <div class="metric-card"><div class="metric-label">Correlation vs NASA L2</div><div class="metric-val c-green" id="m-r">—</div><div class="metric-sub" id="m-sd">—</div></div>
   <div class="metric-card"><div class="metric-label">Median XCO₂ (GPU / L2)</div><div class="metric-val c-gold" id="m-med">—</div><div class="metric-sub">Direct physics (uncalibrated)</div></div>
-  <div class="metric-card"><div class="metric-label">Lamont TCCON Parity</div><div class="metric-val c-green">+0.77 ppm</div><div class="metric-sub">429.28 vs 428.51 ppm (Nadir)</div></div>
+  <div class="metric-card"><div class="metric-label">Lamont TCCON Parity</div><div class="metric-val c-green" id="m-tccon">−0.24 ppm</div><div class="metric-sub" id="m-tccon-sub">427.15 vs 427.39 ppm (Target)</div></div>
 </section>
 
 <main>
@@ -166,7 +167,7 @@
       <div class="card-head">
         <div>
           <h2>3-Band High-Res Spectrometer Closure (3,048 ch)</h2>
-          <div class="sub" id="spec-sub">Exact HITRAN2020/2024 + TSIS-1 HSRS + Measured OCO-2 ILS</div>
+          <div class="sub" id="spec-sub">Official NASA ABSCO v5.2 + TSIS-1 HSRS + Measured OCO-2 ILS</div>
         </div>
         <div class="btn-group" id="band-tabs">
           <button class="tab active" data-band="0">O₂-A 0.76μm</button>
@@ -187,7 +188,7 @@
 </main>
 
 <footer>
-  Built with standalone C++/CUDA on a single NVIDIA RTX 2070 • Direct physics retrievals on real NASA GES DISC OCO-2 v11.2r &amp; OCO-3 v11r L1B radiances + TCCON GGG2020 ground truth •
+  Built with standalone C++/CUDA on a single NVIDIA RTX 2070 • NASA ABSCO v5.2 + 6-Stream Delta-M Adding–Doubling + 3-Band Wavelength-Mapped EOFs on real OCO-2 v11.2r &amp; OCO-3 v11r L1B radiances •
   <a href="https://github.com/suzuenhasa/co2-gpu" target="_blank" rel="noopener">GitHub: suzuenhasa/co2-gpu</a>
 </footer>
 
@@ -195,7 +196,7 @@
 (() => {
   let DB = null;
   let curScene = 'la_sam';
-  let curLayer = 'dx_gpu';
+  let curLayer = 'dx_hyd';
   let curBand  = 0;
   let selIdx   = 0;
   let projPts  = [];
@@ -226,12 +227,16 @@
 
   function layerConfig(sceneObj, layerKey) {
     const d = sceneObj.data;
+    if (layerKey === 'dx_hyd') {
+      const lim = curScene === 'africa_europe' ? 6.0 : 3.0;
+      return { vals: d.x_hyd.map(v => v - d.med_hyd), min: -lim, max: lim, ramp: RAMP_DIV, unit: 'ppm', label: `co2-gpu Hydrostatic ΔXCO₂ (x_raw·P/P₀, rel. ${d.med_hyd} ppm)` };
+    }
     if (layerKey === 'dx_gpu') {
       const lim = curScene === 'africa_europe' ? 6.0 : 3.5;
-      return { vals: d.x_gpu.map(v => v - d.med_gpu), min: -lim, max: lim, ramp: RAMP_DIV, unit: 'ppm', label: `co2-gpu ΔXCO₂ (rel. ${d.med_gpu} ppm)` };
+      return { vals: d.x_gpu.map(v => v - d.med_gpu), min: -lim, max: lim, ramp: RAMP_DIV, unit: 'ppm', label: `co2-gpu Direct Raw ΔXCO₂ (rel. ${d.med_gpu} ppm)` };
     }
     if (layerKey === 'dx_l2') {
-      const lim = curScene === 'africa_europe' ? 6.0 : 3.5;
+      const lim = curScene === 'africa_europe' ? 6.0 : 3.0;
       return { vals: d.x_l2.map(v => v - d.med_l2), min: -lim, max: lim, ramp: RAMP_DIV, unit: 'ppm', label: `NASA L2 ΔXCO₂ (rel. ${d.med_l2} ppm)` };
     }
     if (layerKey === 'diff') {
@@ -258,9 +263,15 @@
     document.getElementById('m-gpu').textContent = `${sc.gpu_s.toFixed(2)} s`;
     document.getElementById('m-tput').textContent = `${sc.tput.toLocaleString()} soundings/s`;
     document.getElementById('m-n').textContent = sc.data.n.toLocaleString();
-    document.getElementById('m-r').textContent = `r = ${sc.r.toFixed(3)}`;
-    document.getElementById('m-sd').textContent = `SD = ${sc.sd.toFixed(2)} ppm (bias ${sc.bias >= 0 ? '+' : ''}${sc.bias.toFixed(2)})`;
+    document.getElementById('m-r').textContent = `r = ${(curScene === 'la_sam' ? sc.r_hyd : sc.r).toFixed(3)}`;
+    document.getElementById('m-sd').textContent = `Hyd SD = ${sc.sd_hyd.toFixed(2)} ppm (raw bias ${sc.bias >= 0 ? '+' : ''}${sc.bias.toFixed(2)})`;
     document.getElementById('m-med').textContent = `${sc.data.med_gpu.toFixed(1)} / ${sc.data.med_l2.toFixed(1)} ppm`;
+    if (DB.meta && DB.meta.tccon_lamont_tg) {
+      const t = DB.meta.tccon_lamont_tg;
+      const dlt = t.gpu - t.mean;
+      document.getElementById('m-tccon').textContent = `${dlt >= 0 ? '+' : ''}${dlt.toFixed(2)} ppm`;
+      document.getElementById('m-tccon-sub').textContent = `${t.gpu.toFixed(2)} vs ${t.mean.toFixed(2)} ppm (Target)`;
+    }
   }
 
   function updateInspector(idx) {

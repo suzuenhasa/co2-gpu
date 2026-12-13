@@ -117,13 +117,13 @@ __device__ __forceinline__ void locate_pt(
     loc_t(ip + 1, it1, ft1);
 }
 
-// Build vertical aerosol/cloud + Rayleigh profiles for band b across NLAY=12 uniform pressure layers
+// Build vertical aerosol/cloud + Rayleigh profiles (full 12 Legendre moments) for band b across NLAY=12 layers
 __device__ __forceinline__ void build_band_scat_profile(
     const DevPhysicsBundle& B, int b, float ps_hpa,
     float aod_dust, float p_dust, float aod_sulf, float aod_ice,
     float cos_th,
     float tau_ray_l[NLAY], float tau_aer_l[NLAY], float taus_aer_l[NLAY],
-    float g_aer_l[NLAY], float p11_aer_l[NLAY], float& tau_scat_tot
+    float chi_aer_l[NLAY][N_CHI], float p11_aer_l[NLAY], float& tau_scat_tot
 ) {
     float tr_tot = (float)B.tau_ray_1atm[b] * (ps_hpa / 1013.25f);
     float td_b = aod_dust * B.ext_m[0 * 3 + b];
@@ -131,12 +131,12 @@ __device__ __forceinline__ void build_band_scat_profile(
     float ti_b = aod_ice  * B.ext_m[2 * 3 + b];
 
     float ssa0 = B.ssa_m[0 * 3 + b], ssa1 = B.ssa_m[1 * 3 + b], ssa2 = B.ssa_m[2 * 3 + b];
-    float g0 = B.chi_m[(0 * 3 + b) * N_CHI + 1];
-    float g1 = B.chi_m[(1 * 3 + b) * N_CHI + 1];
-    float g2 = B.chi_m[(2 * 3 + b) * N_CHI + 1];
-    float p0 = eval_legendre_p11(B.chi_m + (0 * 3 + b) * N_CHI, cos_th);
-    float p1 = eval_legendre_p11(B.chi_m + (1 * 3 + b) * N_CHI, cos_th);
-    float p2 = eval_legendre_p11(B.chi_m + (2 * 3 + b) * N_CHI, cos_th);
+    const float* c0 = B.chi_m + (0 * 3 + b) * N_CHI;
+    const float* c1 = B.chi_m + (1 * 3 + b) * N_CHI;
+    const float* c2 = B.chi_m + (2 * 3 + b) * N_CHI;
+    float p0 = eval_legendre_p11(c0, cos_th);
+    float p1 = eval_legendre_p11(c1, cos_th);
+    float p2 = eval_legendre_p11(c2, cos_th);
 
     // Gaussian vertical weights in normalized pressure sigma = (l+0.5)/NLAY
     float wd[NLAY], ws[NLAY], wi[NLAY];
@@ -162,7 +162,10 @@ __device__ __forceinline__ void build_band_scat_profile(
         tau_aer_l[l]  = ta;
         taus_aer_l[l] = tas;
         float inv = 1.0f / fmaxf(tas, 1e-12f);
-        g_aer_l[l]   = (tas0 * g0 + tas1 * g1 + tas2 * g2) * inv;
+        #pragma unroll
+        for (int k = 0; k < N_CHI; ++k) {
+            chi_aer_l[l][k] = (tas0 * c0[k] + tas1 * c1[k] + tas2 * c2[k]) * inv;
+        }
         p11_aer_l[l] = (tas0 * p0 + tas1 * p1 + tas2 * p2) * inv;
     }
 }
@@ -213,6 +216,7 @@ __device__ __forceinline__ void clamp_co2_state(float x[NX]) {
         x[o + 1] = fmaxf(-0.30f, fminf(0.30f, x[o + 1])); // a1
         x[o + 2] = fmaxf(-0.20f, fminf(0.20f, x[o + 2])); // a2
     }
+    for (int j = 19; j < NX; ++j) x[j] = fmaxf(-25.0f, fminf(25.0f, x[j]));
 }
 
 __global__ void co2_retrieve_kernel(
@@ -222,6 +226,7 @@ __global__ void co2_retrieve_kernel(
     const float* __restrict__ rad_sig_all, // [N_b * 3 * N_CHAN]
     SoundingWork* __restrict__ work_pool,  // [N_b]
     DevSoundingOut* __restrict__ sout_arr,
+    float* __restrict__ res_dump_all,      // optional [N_b * 3 * N_CHAN] normalized residuals (nullptr if disabled)
     int N_b, int max_iter
 ) {
     int sid = blockIdx.x;
@@ -322,9 +327,9 @@ __global__ void co2_retrieve_kernel(
             t_o2T += no2 * sT + cia_l * (S.t_lay[l] / (S.t_lay[l] + 8.0f));
             t_h   += sh_nh[l] * sh;
         }
-        // Empirical global HITRAN2020-Voigt -> ABSCO v5.1 effective O2-A scaling (1.030,
-        // analogous to NASA ACOS v10/v11 O2-A cross-section scaling in Payne et al. 2020)
-        constexpr float C_O2_ABSCO = 1.030f;
+        // Official NASA ABSCO v5.2 includes exact SDV + line mixing + CIA (scale = 1.000);
+        // Open HITRAN2020 Voigt fallback applies empirical 1.030 effective O2-A scale
+        float C_O2_ABSCO = (B.use_absco != 0) ? 1.000f : 1.030f;
         W.o2_base[i] = C_O2_ABSCO * t_o2;
         W.o2_dps[i]  = C_O2_ABSCO * (t_o2P - t_o2) * inv_dPs;
         W.o2_dt[i]   = C_O2_ABSCO * (t_o2T - t_o2) * inv_dT;
@@ -358,10 +363,12 @@ __global__ void co2_retrieve_kernel(
             th  += sh_nh[l] * sh;
             tm  += (1.92e-6f * sh_nd[l]) * sm;
         }
-        W.c1_base[i] = tc;
-        W.c1_grad[i] = tg;
-        W.c1_dps[i]  = (tcP - tc) * inv_dPs;
-        W.c1_dt[i]   = (tcT - tc) * inv_dT;
+        // Payne et al. (2020) / OCO-2 ACOS v11 WCO2 ABSCO v5.x scaling (0.995)
+        float c1_sc = (B.use_absco != 0) ? 0.995f : 1.000f;
+        W.c1_base[i] = c1_sc * tc;
+        W.c1_grad[i] = c1_sc * tg;
+        W.c1_dps[i]  = c1_sc * (tcP - tc) * inv_dPs;
+        W.c1_dt[i]   = c1_sc * (tcT - tc) * inv_dT;
         W.h2o_1[i]   = th;
         W.ch4_1[i]   = tm;
     }
@@ -419,10 +426,13 @@ __global__ void co2_retrieve_kernel(
             0.80f,  // p_dust / Ps
            -3.0f,   // log_aod_sulf (~0.050 dominant continental fine mode)
            -6.5f,   // log_aod_ice  (~0.0015 clear-sky cirrus prior)
-            0.002f, // sif_757 (~0.8% continuum, tightly regularized to break O2-A/cirrus degeneracy!)
+            0.002f, // sif_757
             0.25f, 0.0f, 0.0f, // alb O2A
             0.22f, 0.0f, 0.0f, // alb WCO2
-            0.12f, 0.0f, 0.0f  // alb SCO2
+            0.12f, 0.0f, 0.0f, // alb SCO2
+            0.0f, 0.0f, 0.0f,  // O2A EOFs
+            0.0f, 0.0f, 0.0f,  // WCO2 EOFs
+            0.0f, 0.0f, 0.0f   // SCO2 EOFs
         };
         for (int j = 0; j < NX; ++j) s_x[j] = x_pr[j];
         // Estimate initial albedos directly from continuum radiances!
@@ -452,22 +462,29 @@ __global__ void co2_retrieve_kernel(
        -4.4f, 0.80f, -3.0f, -6.5f, 0.002f,
         0.25f, 0.0f, 0.0f,
         0.22f, 0.0f, 0.0f,
-        0.12f, 0.0f, 0.0f
+        0.12f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f
     };
+    const double eof_inv_sa2 = ILS.has_eof ? (1.0 / (5.0 * 5.0)) : 1e6;
     const double inv_sa2[NX] = {
         1.0 / (0.15 * 0.15),     // xco2_scale (sigma = 60 ppm -> practically unregularized!)
         1.0 / (0.015 * 0.015),   // co2_grad   (sigma = 6 ppm vertical tilt, ACOS-consistent)
         1.0 / (2.5 * 2.5),       // d_psurf    (sigma = 2.5 hPa vs GEOS-5 FP-IT Met)
         1.0 / (1.5 * 1.5),       // d_temp     (sigma = 1.5 K vs GEOS-5 Met, matches ACOS v11!)
         1.0 / (0.6 * 0.6),       // log_h2o
-        1.0 / (1.2 * 1.2),       // log_aod_dust
+        1.0 / (0.8 * 0.8),       // log_aod_dust (clear-sky coarse dust prior ~0.012)
         1.0 / (0.25 * 0.25),     // p_dust
-        1.0 / (1.5 * 1.5),       // log_aod_sulf
-        1.0 / (0.7 * 0.7),       // log_aod_ice (tight clear-sky cirrus prior -> eliminates O2-A/WCO2 cirrus degeneracy!)
-        1.0 / (0.0005 * 0.0005), // sif_757     (pinned tightly like ACOS v11 -> eliminates O2-A SIF/Ps/cirrus degeneracy!)
+        1.0 / (0.9 * 0.9),       // log_aod_sulf (continental fine mode prior ~0.050)
+        1.0 / (0.7 * 0.7),       // log_aod_ice (tight clear-sky cirrus prior)
+        1.0 / (0.0005 * 0.0005), // sif_757
         0.01, 1.0, 4.0,          // O2A albedo
         0.01, 1.0, 4.0,          // WCO2 albedo
-        0.01, 1.0, 4.0           // SCO2 albedo
+        0.01, 1.0, 4.0,          // SCO2 albedo
+        eof_inv_sa2, eof_inv_sa2, eof_inv_sa2,
+        eof_inv_sa2, eof_inv_sa2, eof_inv_sa2,
+        eof_inv_sa2, eof_inv_sa2, eof_inv_sa2
     };
 
     // Shared arrays for 3-band LSI anchors (base + 4 aerosol finite-diff perturbations!)
@@ -486,9 +503,9 @@ __global__ void co2_retrieve_kernel(
             float f_gas[NLAY];
             #pragma unroll
             for (int l = 0; l < NLAY; ++l) f_gas[l] = 1.0f / (float)NLAY;
-            float tr_l[NLAY], ta_l[NLAY], tas_l[NLAY], g_l[NLAY], p11_l[NLAY], ts_tot;
-            build_band_scat_profile(B, b, ps, ad, pd, as, ai, cos_th, tr_l, ta_l, tas_l, g_l, p11_l, ts_tot);
-            eval_anchor_layered_pol(b, c_tau_anch[ia], f_gas, tr_l, ta_l, tas_l, g_l, p11_l,
+            float tr_l[NLAY], ta_l[NLAY], tas_l[NLAY], chi_l[NLAY][N_CHI], p11_l[NLAY], ts_tot;
+            build_band_scat_profile(B, b, ps, ad, pd, as, ai, cos_th, tr_l, ta_l, tas_l, chi_l, p11_l, ts_tot);
+            eval_anchor_layered_pol(b, c_tau_anch[ia], f_gas, tr_l, ta_l, tas_l, chi_l, p11_l,
                                     mus, muv, cos_dphi, sin_dphi,
                                     S.stokes[b][0], S.stokes[b][1], S.stokes[b][2], dst[b][ia]);
             if (ia == 0) dst_ts[b] = ts_tot;
@@ -557,6 +574,9 @@ __global__ void co2_retrieve_kernel(
             const int* sidx = ILS.start_idx[b] + S.fp * N_CHAN;
             const float* wt = ILS.weights[b] + S.fp * N_CHAN * K_ILS;
             const uint8_t* bad = ILS.bad[b] + S.fp * N_CHAN;
+            const float* eof_fp = ILS.has_eof ? (ILS.eof[b] + S.fp * K_EOF * N_CHAN) : nullptr;
+            float cont_b = fmaxf(1e10f, m0 * a0 * s_cont_sol[b]);
+            int eo = 19 + K_EOF * b;
             for (int c = tid; c < N_CHAN; c += BLOCK_THREADS) {
                 float sig = y_sig[b * N_CHAN + c];
                 if (bad[c] || sig > 1e25f) continue;
@@ -567,6 +587,12 @@ __global__ void co2_retrieve_kernel(
                     int idx0 = max(0, min(Nnu - 2, ic + c_ils_off[k]));
                     float v = (1.0f - sh_f) * W.hi_buf[0][idx0] + sh_f * W.hi_buf[0][idx0 + 1];
                     r_m = fmaf(wc[k], v, r_m);
+                }
+                if (eof_fp) {
+                    #pragma unroll
+                    for (int ke = 0; ke < K_EOF; ++ke) {
+                        r_m = fmaf(xv[eo + ke] * cont_b, eof_fp[ke * N_CHAN + c], r_m);
+                    }
                 }
                 double res = ((double)y_obs[b * N_CHAN + c] - (double)r_m) / (double)sig;
                 loc_c += res * res;
@@ -699,6 +725,9 @@ __global__ void co2_retrieve_kernel(
             const int* sidx = ILS.start_idx[b] + S.fp * N_CHAN;
             const float* wt = ILS.weights[b] + S.fp * N_CHAN * K_ILS;
             const uint8_t* bad = ILS.bad[b] + S.fp * N_CHAN;
+            const float* eof_fp = ILS.has_eof ? (ILS.eof[b] + S.fp * K_EOF * N_CHAN) : nullptr;
+            float cont_b = fmaxf(1e10f, m0 * a0 * s_cont_sol[b]);
+            int eo = 19 + K_EOF * b;
             for (int c = tid; c < N_CHAN; c += BLOCK_THREADS) {
                 float sig = y_sig[b * N_CHAN + c];
                 if (bad[c] || sig > 1e25f) {
@@ -719,9 +748,16 @@ __global__ void co2_retrieve_kernel(
                         acc[m] = fmaf(wk, v, acc[m]);
                     }
                 }
+                float r_m = acc[0];
+                if (eof_fp) {
+                    #pragma unroll
+                    for (int ke = 0; ke < K_EOF; ++ke) {
+                        r_m = fmaf(s_x[eo + ke] * cont_b, eof_fp[ke * N_CHAN + c], r_m);
+                    }
+                }
                 float inv_s = 1.0f / sig;
                 float xn_c = 1.0f - (float)ic * inv_n;
-                // Pack 19-column Jacobian & weighted residual for channel c
+                // Pack NX-column Jacobian & weighted residual for channel c
                 W.j_ch[0][c] = acc[2] * inv_s;
                 W.j_ch[1][c] = acc[3] * inv_s;
                 W.j_ch[2][c] = acc[4] * inv_s;
@@ -739,7 +775,14 @@ __global__ void co2_retrieve_kernel(
                 W.j_ch[ao][c]     = su;
                 W.j_ch[ao + 1][c] = su * xn_c;
                 W.j_ch[ao + 2][c] = su * xn_c * xn_c;
-                W.j_ch[NX][c]     = (y_obs[b * N_CHAN + c] - acc[0]) * inv_s;
+                if (eof_fp) {
+                    float cf = cont_b * inv_s;
+                    #pragma unroll
+                    for (int ke = 0; ke < K_EOF; ++ke) {
+                        W.j_ch[eo + ke][c] = cf * eof_fp[ke * N_CHAN + c];
+                    }
+                }
+                W.j_ch[NX][c]     = (y_obs[b * N_CHAN + c] - r_m) * inv_s;
             }
             __syncthreads();
 
@@ -784,7 +827,7 @@ __global__ void co2_retrieve_kernel(
                 if (solve_chol_nx(A, s_g, dx)) {
                     double max_step = 0.0;
                     for (int j = 0; j < NX; ++j) {
-                        double slim = (j == 2) ? 10.0 : ((j == 3) ? 4.0 : ((j >= 5 && j <= 8) ? 1.0 : 0.15));
+                        double slim = (j == 2) ? 10.0 : ((j == 3) ? 4.0 : ((j >= 5 && j <= 8) ? 1.0 : ((j >= 19) ? 4.0 : 0.15)));
                         double d = fmax(-slim, fmin(slim, dx[j]));
                         s_xt[j] = s_x[j] + (float)d;
                         max_step = fmax(max_step, fabs(d));
@@ -850,11 +893,18 @@ __global__ void co2_retrieve_kernel(
         const int* sidx = ILS.start_idx[b] + S.fp * N_CHAN;
         const float* wt = ILS.weights[b] + S.fp * N_CHAN * K_ILS;
         const uint8_t* bad = ILS.bad[b] + S.fp * N_CHAN;
+        const float* eof_fp = ILS.has_eof ? (ILS.eof[b] + S.fp * K_EOF * N_CHAN) : nullptr;
+        float cont_b = fmaxf(1e10f, m0 * a0 * s_cont_sol[b]);
+        int eo = 19 + K_EOF * b;
+        float* rdump = res_dump_all ? (res_dump_all + ((size_t)sid * 3 + b) * N_CHAN) : nullptr;
         double s_e2 = 0.0;
         int n_ok = 0;
         for (int c = tid; c < N_CHAN; c += BLOCK_THREADS) {
             float sig = y_sig[b * N_CHAN + c];
-            if (bad[c] || sig > 1e25f) continue;
+            if (bad[c] || sig > 1e25f) {
+                if (rdump) rdump[c] = 0.0f;
+                continue;
+            }
             int ic = sidx[c] + sh_i;
             const float* wc = wt + c * K_ILS;
             float rm = 0.0f;
@@ -862,7 +912,12 @@ __global__ void co2_retrieve_kernel(
                 int idx0 = max(0, min(Nnu - 2, ic + c_ils_off[k]));
                 rm = fmaf(wc[k], (1.0f - sh_f) * W.hi_buf[0][idx0] + sh_f * W.hi_buf[0][idx0 + 1], rm);
             }
+            if (eof_fp) {
+                #pragma unroll
+                for (int ke = 0; ke < K_EOF; ++ke) rm = fmaf(s_x[eo + ke] * cont_b, eof_fp[ke * N_CHAN + c], rm);
+            }
             double df = (double)y_obs[b * N_CHAN + c] - (double)rm;
+            if (rdump) rdump[c] = (float)(df / (double)cont_b);
             s_e2 += df * df;
             n_ok++;
         }
@@ -910,6 +965,7 @@ __global__ void co2_retrieve_kernel(
 // ============================================================================
 DevPhysicsBundle upload_physics_bundle(const HostPhysicsBundle& H) {
     DevPhysicsBundle D{};
+    D.use_absco = H.use_absco;
     for (int b = 0; b < 3; ++b) {
         D.n_nu[b] = H.n_nu[b]; D.nu0[b] = H.nu0[b]; D.dnu[b] = H.dnu[b];
         D.wl_c[b] = H.wl_c[b]; D.tau_ray_1atm[b] = H.tau_ray_1atm[b];
@@ -942,6 +998,7 @@ void free_physics_bundle(DevPhysicsBundle& D) {
 
 DevILS upload_ils(const HostILS& H) {
     DevILS D{};
+    D.has_eof = H.has_eof;
     for (int b = 0; b < 3; ++b) {
         CUDA_CHECK(cudaMalloc(&D.start_idx[b], H.start_idx[b].size() * sizeof(int)));
         CUDA_CHECK(cudaMemcpy(D.start_idx[b], H.start_idx[b].data(), H.start_idx[b].size() * sizeof(int), cudaMemcpyHostToDevice));
@@ -949,19 +1006,28 @@ DevILS upload_ils(const HostILS& H) {
         CUDA_CHECK(cudaMemcpy(D.weights[b], H.weights[b].data(), H.weights[b].size() * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMalloc(&D.bad[b], H.bad[b].size() * sizeof(uint8_t)));
         CUDA_CHECK(cudaMemcpy(D.bad[b], H.bad[b].data(), H.bad[b].size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
+        if (H.has_eof && !H.eof[b].empty()) {
+            CUDA_CHECK(cudaMalloc(&D.eof[b], H.eof[b].size() * sizeof(float)));
+            CUDA_CHECK(cudaMemcpy(D.eof[b], H.eof[b].data(), H.eof[b].size() * sizeof(float), cudaMemcpyHostToDevice));
+        } else {
+            D.eof[b] = nullptr;
+        }
     }
     return D;
 }
 
 void free_ils(DevILS& D) {
-    for (int b = 0; b < 3; ++b) { cudaFree(D.start_idx[b]); cudaFree(D.weights[b]); cudaFree(D.bad[b]); }
+    for (int b = 0; b < 3; ++b) {
+        cudaFree(D.start_idx[b]); cudaFree(D.weights[b]); cudaFree(D.bad[b]);
+        if (D.eof[b]) cudaFree(D.eof[b]);
+    }
 }
 
 int main(int argc, char** argv) {
-    std::string l1b_path, met_path, lite_path;
+    std::string l1b_path, met_path, lite_path, eof_path, dump_res_path;
     std::string bundle_path = "cache/co2_physics_bundle.bin";
     std::string out_path = "out/co2_gpu.co2out";
-    int stride = 1, max_iter = 8, batch_sz = 256;
+    int stride = 1, max_iter = 12, batch_sz = 256;
     bool qf0_only = true, standalone_l1b = false;
     double lat_min = -90.0, lat_max = 90.0, lon_min = -180.0, lon_max = 180.0;
 
@@ -972,6 +1038,8 @@ int main(int argc, char** argv) {
         else if (a == "--met") met_path = next();
         else if (a == "--lite") lite_path = next();
         else if (a == "--bundle") bundle_path = next();
+        else if (a == "--eof") eof_path = next();
+        else if (a == "--dump-res") dump_res_path = next();
         else if (a == "--out") out_path = next();
         else if (a == "--stride") stride = atoi(next().c_str());
         else if (a == "--max-iter") max_iter = atoi(next().c_str());
@@ -983,7 +1051,7 @@ int main(int argc, char** argv) {
         }
     }
     if (l1b_path.empty() || met_path.empty()) {
-        fprintf(stderr, "Usage: co2-swath-gpu --l1b L1BSc.h5 --met L2Met.h5 [--lite LtCO2.nc4] [--standalone-l1b] [--bbox lat0,lat1,lon0,lon1] [--stride 1] [--out out.co2out]\n");
+        fprintf(stderr, "Usage: co2-swath-gpu --l1b L1BSc.h5 --met L2Met.h5 [--lite LtCO2.nc4] [--eof eof.bin] [--standalone-l1b] [--bbox lat0,lat1,lon0,lon1] [--stride 1] [--out out.co2out]\n");
         return 1;
     }
 
@@ -995,6 +1063,7 @@ int main(int argc, char** argv) {
     auto t_io0 = std::chrono::steady_clock::now();
     if (!load_oco_granule(l1b_path, met_path, lite_path, HB, stride, qf0_only, standalone_l1b,
                           lat_min, lat_max, lon_min, lon_max, G)) return 1;
+    if (!load_eof_basis(eof_path, G.ils)) return 1;
     double io_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_io0).count();
     printf("[IO] Loaded %d soundings (3 x 1016 ch) in %.2f s\n", G.N, io_s);
     if (G.N == 0) return 0;
@@ -1008,11 +1077,26 @@ int main(int argc, char** argv) {
     float*          d_rsig = nullptr;
     SoundingWork*   d_work = nullptr;
     DevSoundingOut* d_sout = nullptr;
+    float*          d_rdump = nullptr;
     CUDA_CHECK(cudaMalloc(&d_sin,  (size_t)Bmax * sizeof(DevSoundingIn)));
     CUDA_CHECK(cudaMalloc(&d_robs, (size_t)Bmax * 3 * N_CHAN * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_rsig, (size_t)Bmax * 3 * N_CHAN * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_work, (size_t)Bmax * sizeof(SoundingWork)));
     CUDA_CHECK(cudaMalloc(&d_sout, (size_t)Bmax * sizeof(DevSoundingOut)));
+    std::vector<float> h_rdump;
+    FILE* f_res = nullptr;
+    if (!dump_res_path.empty()) {
+        CUDA_CHECK(cudaMalloc(&d_rdump, (size_t)Bmax * 3 * N_CHAN * sizeof(float)));
+        h_rdump.resize((size_t)Bmax * 3 * N_CHAN);
+        f_res = fopen(dump_res_path.c_str(), "wb");
+        if (f_res) {
+            uint32_t rh[4] = { 0x434F3252u, (uint32_t)G.N, 3u, (uint32_t)N_CHAN };
+            fwrite(rh, 4, 4, f_res);
+            // Save exact per-footprint wavelengths [3 * 8 * 1016] doubles for wavelength-space SVD!
+            fwrite(G.ils.wl_chan, sizeof(double), 3 * 8 * N_CHAN, f_res);
+            fwrite(G.fp_idx.data(), sizeof(int32_t), G.N, f_res);
+        }
+    }
 
     std::vector<DevSoundingOut> h_sout(Bmax);
     std::vector<Co2SoundingResult> results(G.N);
@@ -1029,12 +1113,17 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpy(d_rsig, G.rad_sig.data() + (size_t)p0 * 3 * N_CHAN, (size_t)nb * 3 * N_CHAN * sizeof(float), cudaMemcpyHostToDevice));
 
         CUDA_CHECK(cudaEventRecord(ev0));
-        co2_retrieve_kernel<<<nb, BLOCK_THREADS>>>(dB, dILS, d_sin, d_robs, d_rsig, d_work, d_sout, nb, max_iter);
+        co2_retrieve_kernel<<<nb, BLOCK_THREADS>>>(dB, dILS, d_sin, d_robs, d_rsig, d_work, d_sout, d_rdump, nb, max_iter);
         CUDA_CHECK(cudaEventRecord(ev1));
         CUDA_CHECK(cudaEventSynchronize(ev1));
         float bms = 0.0f;
         CUDA_CHECK(cudaEventElapsedTime(&bms, ev0, ev1));
         gpu_ms_tot += bms;
+
+        if (f_res && d_rdump) {
+            CUDA_CHECK(cudaMemcpy(h_rdump.data(), d_rdump, (size_t)nb * 3 * N_CHAN * sizeof(float), cudaMemcpyDeviceToHost));
+            fwrite(h_rdump.data(), sizeof(float), (size_t)nb * 3 * N_CHAN, f_res);
+        }
 
         CUDA_CHECK(cudaMemcpy(h_sout.data(), d_sout, (size_t)nb * sizeof(DevSoundingOut), cudaMemcpyDeviceToHost));
         for (int i = 0; i < nb; ++i) {
@@ -1108,6 +1197,8 @@ int main(int argc, char** argv) {
     hdr.elapsed_gpu_s = (float)gpu_s; hdr.elapsed_wall_s = (float)wall_s; hdr.throughput_s_s = (float)tput;
     write_co2out(out_path, hdr, results);
 
+    if (f_res) { fclose(f_res); printf("[RES] Wrote spectral residuals to %s\n", dump_res_path.c_str()); }
+    if (d_rdump) cudaFree(d_rdump);
     cudaFree(d_sin); cudaFree(d_robs); cudaFree(d_rsig); cudaFree(d_work); cudaFree(d_sout);
     free_ils(dILS); free_physics_bundle(dB);
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);

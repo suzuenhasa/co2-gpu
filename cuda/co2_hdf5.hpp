@@ -19,9 +19,11 @@ namespace co2gpu {
 
 static constexpr uint32_t BUNDLE_MAGIC = 0x434F3242u; // "CO2B"
 static constexpr uint32_t CO2OUT_MAGIC = 0x434F324Fu; // "CO2O"
+static constexpr uint32_t EOF_MAGIC    = 0x434F3245u; // "CO2E"
 
 struct HostPhysicsBundle {
     int n_nu[3];
+    int use_absco = 0; // 1 = official NASA ABSCO v5.2 (no empirical O2 scaling!), 0 = HITRAN Voigt
     double nu0[3], dnu[3], wl_c[3], tau_ray_1atm[3];
     std::vector<float> p_grid, t_ref, dt_off;
     std::vector<float> solar[3], cia_o2;
@@ -41,6 +43,7 @@ inline bool load_physics_bundle(const std::string& path, HostPhysicsBundle& B) {
     }
     int np = hdr[2], nt = hdr[3];
     B.n_nu[0] = hdr[4]; B.n_nu[1] = hdr[5]; B.n_nu[2] = hdr[6];
+    B.use_absco = (int)hdr[9];
     if (np != NP_LUT || nt != NT_LUT) {
         fprintf(stderr, "[ERR] Bundle NP=%d NT=%d mismatch\n", np, nt);
         fclose(f); return false;
@@ -69,8 +72,9 @@ inline bool load_physics_bundle(const std::string& path, HostPhysicsBundle& B) {
     ok &= rd_f(B.chi_m, 9 * N_CHI);
     fclose(f);
     if (!ok) { fprintf(stderr, "[ERR] Truncated bundle %s\n", path.c_str()); return false; }
-    printf("[BUNDLE] Loaded %s: N_nu=[%d, %d, %d], NP=%d, NT=%d, 3 Mie modes\n",
-           path.c_str(), B.n_nu[0], B.n_nu[1], B.n_nu[2], np, nt);
+    printf("[BUNDLE] Loaded %s (%s): N_nu=[%d, %d, %d], NP=%d, NT=%d, 3 Mie modes\n",
+           path.c_str(), B.use_absco ? "NASA ABSCO v5.2" : "HITRAN2020 Voigt",
+           B.n_nu[0], B.n_nu[1], B.n_nu[2], np, nt);
     return true;
 }
 
@@ -78,8 +82,53 @@ struct HostILS {
     std::vector<int>     start_idx[3]; // [8 * N_CHAN]
     std::vector<float>   weights[3];   // [8 * N_CHAN * K_ILS]
     std::vector<uint8_t> bad[3];       // [8 * N_CHAN]
+    std::vector<float>   eof[3];       // [8 * K_EOF * N_CHAN]
+    int                  has_eof = 0;
     double wl_chan[3][8][N_CHAN];      // exact channel wavelength [um]
 };
+
+// Load wavelength-mapped ACOS EOFs (works seamlessly across both OCO-2 and OCO-3!)
+inline bool load_eof_basis(const std::string& path, HostILS& ils) {
+    for (int b = 0; b < 3; ++b) ils.eof[b].assign(8 * K_EOF * N_CHAN, 0.0f);
+    ils.has_eof = 0;
+    if (path.empty()) return true;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) { fprintf(stderr, "[ERR] Cannot open EOF file %s\n", path.c_str()); return false; }
+    uint32_t hdr[8];
+    if (fread(hdr, 4, 8, f) != 8 || hdr[0] != EOF_MAGIC || hdr[2] != K_EOF) {
+        fprintf(stderr, "[ERR] Invalid EOF header in %s\n", path.c_str());
+        fclose(f); return false;
+    }
+    for (int b = 0; b < 3; ++b) {
+        uint32_t nw = hdr[3 + b];
+        std::vector<double> wl_tab(nw);
+        std::vector<float> vecs((size_t)K_EOF * nw);
+        if (fread(wl_tab.data(), 8, nw, f) != nw || fread(vecs.data(), 4, (size_t)K_EOF * nw, f) != (size_t)K_EOF * nw) {
+            fprintf(stderr, "[ERR] Truncated EOF file %s\n", path.c_str());
+            fclose(f); return false;
+        }
+        // Interpolate wavelength-mapped EOF basis onto each footprint's exact dispersion grid!
+        for (int fp = 0; fp < 8; ++fp) {
+            for (int k = 0; k < K_EOF; ++k) {
+                const float* src = &vecs[(size_t)k * nw];
+                float* dst = &ils.eof[b][(fp * K_EOF + k) * N_CHAN];
+                for (int c = 0; c < N_CHAN; ++c) {
+                    double wl = ils.wl_chan[b][fp][c];
+                    if (wl <= wl_tab.front() || wl >= wl_tab.back()) { dst[c] = 0.0f; continue; }
+                    auto it = std::lower_bound(wl_tab.begin(), wl_tab.end(), wl);
+                    int hi = (int)(it - wl_tab.begin());
+                    int lo = std::max(0, hi - 1);
+                    double f_w = (wl - wl_tab[lo]) / std::max(wl_tab[hi] - wl_tab[lo], 1e-12);
+                    dst[c] = (float)((1.0 - f_w) * src[lo] + f_w * src[hi]);
+                }
+            }
+        }
+    }
+    fclose(f);
+    ils.has_eof = 1;
+    printf("[EOF] Loaded wavelength-mapped %d-EOF/band basis from %s\n", K_EOF, path.c_str());
+    return true;
+}
 
 struct LiteRef {
     float xco2, xco2_raw, xco2_apriori, psurf, aod_tot, fs_rel;
@@ -445,13 +494,14 @@ inline bool load_oco_granule(
                 if (!std::isfinite(rv) || rv <= 0.0f || G.ils.bad[b][fp * N_CHAN + c]) {
                     dst_s[c] = 1e30f;
                 } else {
-                    // Per-band forward-model spectroscopy noise floor (O2-A 0.55%, WCO2 0.28%, SCO2 1.1%
-                    // reflecting unmodeled 2.06 um CO2 line-mixing so O2-A anchors surface pressure cleanly!)
-                    static constexpr double SYS_FRAC[3] = { 0.0055, 0.0028, 0.0110 };
+                    // Per-band forward-model spectroscopy noise floor:
+                    // NASA ABSCO v5.2 resolves SDV+line-mixing cleanly (~0.25%), whereas open HITRAN Voigt needs wider floor
+                    static constexpr double SYS_ABSCO[3]  = { 0.0028, 0.0022, 0.0032 };
+                    static constexpr double SYS_HITRAN[3] = { 0.0055, 0.0028, 0.0110 };
                     double c0 = snr_c[((b * 8 + fp) * N_CHAN + c) * 2 + 0];
                     double c1 = snr_c[((b * 8 + fp) * N_CHAN + c) * 2 + 1];
                     double sig_inst = (c0 > 0 && c1 >= 0) ? sqrt(c0 * c0 + c1 * std::max((double)rv, 1e16)) : (0.003 * rmax);
-                    double sig_sys  = SYS_FRAC[b] * rmax;
+                    double sig_sys  = (B.use_absco ? SYS_ABSCO[b] : SYS_HITRAN[b]) * rmax;
                     dst_s[c] = (float)sqrt(sig_inst * sig_inst + sig_sys * sig_sys);
                 }
             }

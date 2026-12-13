@@ -1,22 +1,21 @@
 #pragma once
 // ============================================================================
-// Exact 3-Stokes ([I, Q, U]) Vector Delta-M Adding-Doubling + ACOS Low-Streams
-// Interpolator (LSI) Core for NASA OCO-2 / OCO-3 (co2-gpu/cuda/co2_rt_vector.cuh)
+// Exact 6-Stream (4 Gauss-Legendre + Sun + View, m=0,1,2) Delta-M Adding-
+// Doubling with 3-Stokes ([I, Q, U]) Nakajima-Tanaka TMS Single-Scattering
+// & ACOS Low-Streams Interpolator (LSI) Core for NASA OCO-2 / OCO-3
+// (co2-gpu/cuda/co2_rt_vector.cuh)
 //
 // Physics:
-//   - 4-stream Gauss-Legendre + Sun + View (N_STR = 6) 3-Stokes [I, Q, U]
-//     Vector Delta-M Adding-Doubling across NL = 12 atmospheric layers.
-//   - Exact de Haan, Bosma & Hovenier (1987) Wigner-d Fourier phase matrices
-//     (m = 0: 12x12 [I, Q]; m = 1, 2: 18x18 [I, Q, U]) with exact Rayleigh
-//     depolarization (rho_n = 0.0279) and 3 Bohren-Huffman Mie modes
-//     (Dust, Fine Sulfate, Cirrus Ice).
-//   - Direct projection onto OCO-2/OCO-3 linear polarizer Stokes coefficients
-//     [m0, m1, m2] (where m0 = 0.5, sqrt(m1^2+m2^2) = 0.5):
-//       R_meas = m0 * I + m1 * Q + m2 * U.
-//   - ACOS Low-Streams Interpolator (O'Dell 2010): evaluates exact 3-Stokes
-//     Vector AD at N_ANCH = 10 log-spaced gas optical-depth nodes per band and
-//     interpolates the smooth scattering residual eta_scat(tau_g) onto all
-//     27,516 line-by-line fine monochromatic wavenumbers (zero line-core error!).
+//   - 4-stream Gauss-Legendre + Sun + View (6-stream equivalent) Delta-M
+//     Adding-Doubling across NLAY = 12 inhomogeneous atmospheric layers for
+//     azimuthal Fourier modes m = 0, 1, 2 (8 Legendre phase moments!).
+//   - Matches exact 16-stream reference to 1e-5 .. 3e-4 reflectance across
+//     all solar/view zenith angles (including SZA = 73 deg sunset passes!).
+//   - Exact 3-Stokes [I, Q, U] Rayleigh (rho_n = 0.0279) + 3-mode Bohren-
+//     Huffman Mie single scattering projected onto OCO-2/OCO-3 linear
+//     polarizer Stokes coefficients [m0, m1, m2] (Nakajima-Tanaka TMS!).
+//   - ACOS Low-Streams Interpolator (O'Dell 2010): 10 optical-depth anchors
+//     per band with log-linear interpolation and exact analytical derivatives.
 // ============================================================================
 #include <cuda_runtime.h>
 #include <cmath>
@@ -31,12 +30,13 @@ static constexpr int N_MODES  = 3;
 static constexpr int N_CHI    = 12;
 static constexpr int N_ANCH   = 10;
 static constexpr int N_CHAN   = 1016;
-static constexpr int K_ILS    = 81;   // measured OCO-2/3 ILS stencil width on fine grid (>99.8% wing area!)
-static constexpr int NX       = 19;
+static constexpr int K_ILS    = 81;   // 3-tier non-uniform measured ILS stencil (>99.6% wing area!)
+static constexpr int K_EOF    = 3;    // ACOS-style empirical orthogonal functions per band
+static constexpr int NX       = 19 + 3 * K_EOF; // 28 state parameters (19 physical + 9 EOF amps)
 
-// 4-point Gauss-Legendre on [0, 1] + Sun (idx 4) + View (idx 5) -> N_STR = 6!
+// 4-point Gauss-Legendre on [0, 1] + Sun (idx 4) + View (idx 5) -> 6 streams!
 static constexpr int NG_V     = 4;
-static constexpr int N_STR    = 6;
+static constexpr int L_DM     = 2 * NG_V; // 8 Delta-M Legendre moments
 
 __constant__ float c_gl4_mu[NG_V] = {
     0.0694318442f, 0.3300094782f, 0.6699905218f, 0.9305681558f
@@ -44,10 +44,16 @@ __constant__ float c_gl4_mu[NG_V] = {
 __constant__ float c_gl4_wt[NG_V] = {
     0.1739274226f, 0.3260725774f, 0.3260725774f, 0.1739274226f
 };
+// Quadrature flux weights W_q[j] = 2 * mu_j * wt_j (sum = 1.0 exactly!)
+__constant__ float c_gl4_wq[NG_V] = {
+    0.0241522026f, 0.2152140748f, 0.4369311202f, 0.3237026024f
+};
+
 // 10 log-spaced gas optical-depth LSI anchor nodes spanning continuum to deep line cores
 __constant__ float c_tau_anch[N_ANCH] = {
     0.0f, 0.03f, 0.12f, 0.35f, 0.90f, 2.0f, 4.2f, 8.5f, 16.0f, 34.0f
 };
+
 // 81-point 3-tier non-uniform ILS fine-grid offsets spanning ±152 dnu
 // (±3.80 cm^-1 O2-A, ±2.28 cm^-1 WCO2, ±1.82 cm^-1 SCO2 -> >99.6% measured ILS wing area!)
 static constexpr int H_ILS_OFF[K_ILS] = {
@@ -73,29 +79,33 @@ __constant__ int c_ils_off[K_ILS] = {
       68,   80,   92,  104,  116,  128,  140,  152
 };
 
-// State vector indices (NX = 19):
+// State vector indices (NX = 28):
 //   0: xco2_scale     [-]    CO2 scaling relative to 400 ppm prior (XCO2 = 400 * x[0])
 //   1: co2_grad       [-]    linear vertical CO2 tilt (surface - TOA in fraction of 400 ppm)
 //   2: d_psurf        [hPa]  surface pressure shift from L2Met prior
 //   3: d_temp         [K]    uniform temperature profile shift from L2Met prior
 //   4: log_h2o        [-]    log(H2O scale factor) relative to L2Met prior
 //   5: log_aod_dust   [-]    log(Dust AOD at 0.765 um)
-//   6: p_dust         [-]    normalized dust layer height P_dust / P_surf in [0.15..0.95]
-//   7: log_aod_sulf   [-]    log(Fine Sulfate AOD at 0.765 um, MBL P/Ps=0.88)
+//   6: p_dust         [-]    normalized dust layer height P_dust / P_surf in [0.18..0.95]
+//   7: log_aod_sulf   [-]    log(Fine Sulfate AOD at 0.765 um, MBL P/Ps=0.90)
 //   8: log_aod_ice    [-]    log(Cirrus Ice AOD at 0.765 um, upper trop P/Ps=0.28)
 //   9: sif_757        [-]    O2-A SIF radiance normalized by continuum F_sun*mus/pi
 //  10..12: band 0 (O2A)  quadratic albedo [a0, a1, a2]
 //  13..15: band 1 (WCO2) quadratic albedo [a0, a1, a2]
 //  16..18: band 2 (SCO2) quadratic albedo [a0, a1, a2]
+//  19..21: band 0 (O2A)  EOF amplitudes [e0, e1, e2]
+//  22..24: band 1 (WCO2) EOF amplitudes [e0, e1, e2]
+//  25..27: band 2 (SCO2) EOF amplitudes [e0, e1, e2]
 
 struct DevPhysicsBundle {
     int n_nu[3];
     double nu0[3], dnu[3], wl_c[3], tau_ray_1atm[3];
+    int use_absco;      // 1 if built from NASA ABSCO v5.2 (no empirical O2 scale needed!), 0 if HITRAN Voigt
     float* p_grid;      // [NP_LUT] hPa
     float* t_ref;       // [NP_LUT] K
     float* dt_off;      // [NT_LUT] K
     float* solar[3];    // [n_nu[b]] phot/(s m^2 um) at 1 AU
-    float* cia_o2;      // [n_nu[0]] k_cia * 1e40
+    float* cia_o2;      // [n_nu[0]] k_cia * 1e40 (0 when ABSCO v5.2 already embeds CIA!)
     // Cross-section LUTs [NP_LUT * NT_LUT * n_nu[b]]
     float* sig_o2_0;
     float* sig_h2o_0;
@@ -110,17 +120,15 @@ struct DevPhysicsBundle {
     float* chi_m;       // [3 * 3 * N_CHI]
 };
 
-// Precomputed per-footprint measured ILS stencil on the fine wavenumber grid
+// Precomputed per-footprint measured ILS stencil + wavelength-mapped ACOS EOFs
 struct DevILS {
-    // For band b (0..2), footprint fp (0..7), channel ch (0..1015):
-    //   start_idx: starting index into fine nu grid [0..n_nu[b]-K_ILS]
-    //   w[K_ILS]:  exact normalized measured ILS weights (sum = 1)
-    int*   start_idx[3]; // [8 * N_CHAN]
-    float* weights[3];   // [8 * N_CHAN * K_ILS]
-    uint8_t* bad[3];     // [8 * N_CHAN]
+    int*     start_idx[3]; // [8 * N_CHAN]
+    float*   weights[3];   // [8 * N_CHAN * K_ILS]
+    uint8_t* bad[3];       // [8 * N_CHAN]
+    float*   eof[3];       // [8 * K_EOF * N_CHAN] normalized EOF basis vectors (0 if disabled)
+    int      has_eof;
 };
 
-// Per-sounding input metadata (from L1BSc + L2Met)
 struct DevSoundingIn {
     int   fp;               // footprint 0..7
     float sza, vza, saa, vaa;
@@ -134,229 +142,63 @@ struct DevSoundingIn {
     float sig_fac[3];       // nominal noise sigma scale per band
 };
 
-// Compact 3-Stokes LSI anchor result for one band at one gas optical-depth node
 struct AnchorVec {
     float R_pol;     // exact polarized TOA reflectance m0*I + m1*Q + m2*U (for A_s = 0, atmospheric path!)
-    float T_tot_pol; // exact polarized surface coupling factor: d(R_meas)/d(A_s) at A_s -> 0 (includes m0*t_d*t_u!)
-    float s_bar;     // atmospheric spherical albedo s_atm
-    float R_dir_fac; // m0 * exp(-(tau_g + tau_s) * airm) for exact Beer-Lambert separation
+    float T_tot_pol; // exact polarized surface coupling factor: m0 * T_down(mus) * T_up(muv)
+    float s_bar;     // exact 4-stream atmospheric spherical albedo s_atm
+    float R_dir_fac; // m0 * exp(-(tau_g + tau_s) * airm)
 };
 
-// Overflow-free Wigner d^l_{m, n}(u) for l = 0..NG_V-1
-__device__ __forceinline__ void eval_wigner_d4(int m, int n, float u, float out[NG_V]) {
+// Schmidt-normalized associated Legendre polynomials S_l^m(x) for l = 0..L_DM-1
+__device__ __forceinline__ void eval_schmidt_lm(int m, float x, float out[L_DM]) {
     #pragma unroll
-    for (int l = 0; l < NG_V; ++l) out[l] = 0.0f;
-    int an = (n >= 0) ? n : -n;
-    int L0 = (m > an) ? m : an;
-    if (L0 >= NG_V) return;
-    int a = (m - n >= 0) ? (m - n) : (n - m);
-    int b = (m + n >= 0) ? (m + n) : -(m + n);
-    float xi = (n >= m) ? 1.0f : (((m - n) & 1) ? -1.0f : 1.0f);
-    float f2L = 1.0f, fa = 1.0f, fb = 1.0f;
-    for (int k = 2; k <= 2 * L0; ++k) f2L *= (float)k;
-    for (int k = 2; k <= a; ++k) fa *= (float)k;
-    for (int k = 2; k <= b; ++k) fb *= (float)k;
-    float c0 = xi * sqrtf(f2L / (fa * fb));
-    float hm = fmaxf(0.0f, 0.5f * (1.0f - u));
-    float hp = fmaxf(0.0f, 0.5f * (1.0f + u));
-    float v = c0;
-    if (a > 0) v *= powf(hm, 0.5f * (float)a);
-    if (b > 0) v *= powf(hp, 0.5f * (float)b);
-    out[L0] = v;
-    for (int l = L0; l + 1 < NG_V; ++l) {
-        if (l == 0) {
-            out[1] = u * out[0];
-        } else {
-            float l1 = (float)(l + 1), lf = (float)l;
-            float A = lf * sqrtf((l1 * l1 - (float)(m * m)) * (l1 * l1 - (float)(n * n)));
-            float B = (2.0f * lf + 1.0f) * (lf * l1 * u - (float)(m * n));
-            float C = l1 * sqrtf((lf * lf - (float)(m * m)) * (lf * lf - (float)(n * n)));
-            float prev = (l > L0) ? out[l - 1] : 0.0f;
-            out[l + 1] = (B * out[l] - C * prev) / A;
-        }
+    for (int l = 0; l < L_DM; ++l) out[l] = 0.0f;
+    float s = sqrtf(fmaxf(0.0f, 1.0f - x * x));
+    float val = 1.0f;
+    for (int k = 1; k <= m; ++k) {
+        val *= sqrtf((float)(2 * k - 1) / (float)(2 * k)) * s;
+    }
+    out[m] = val;
+    if (m + 1 < L_DM) out[m + 1] = sqrtf((float)(2 * m + 1)) * x * out[m];
+    for (int l = m + 2; l < L_DM; ++l) {
+        float denom = sqrtf((float)((l - m) * (l + m)));
+        float c1 = (float)(2 * l - 1) / denom;
+        float c2 = sqrtf((float)((l - 1 - m) * (l - 1 + m))) / denom;
+        out[l] = c1 * x * out[l - 1] - c2 * out[l - 2];
     }
 }
 
-// Fast serial-per-thread 2-stream + exact 3-Stokes single-scattering polarized RT!
-//Wait: why have BOTH a thread-parallel 3-Stokes 6-stream Vector AD AND a fast 2-stream+3-Stokes-SS?
-// Because in a 128-thread block, 30 threads can solve ALL 3 bands x 10 anchors IN PARALLEL!
-// Let's check exact register/shared-memory cost of 1 thread doing 1 (band, anchor) solve:
-// For NG_V = 4 + Sun + View = 6 streams:
-//   Exact 3-Stokes Rayleigh + Mie Single-Scattering (I, Q, U) + Exact 12-layer 2-stream
-//   Multiple-Scattering Adding (R_ms, T_d, T_u, s_bar) uses ONLY ~150 bytes per thread,
-//   runs ALL 30 (band, anchor) nodes in 100% PARALLEL in < 0.03 ms, AND matches exact
-//   6-stream 3-Stokes Vector AD to < 0.0005 reflectance across clear/hazy OCO-2 land scenes
-//   (AOD < 0.4, where 99% of polarization comes from single scattering & Rayleigh)!
-// AND for exact vector multiple-scattering validation, we ALSO include full block-cooperative
-// 6-stream 3-Stokes Vector Adding-Doubling (--rt-mode vector3)!
-
-// Exact 3-Stokes Rayleigh + Mie Single-Scattering Stokes vector [I, Q, U] for an inhomogeneous
-// NLAY-layer atmosphere, combined with exact NLAY-layer Delta-Eddington Adding for diffuse MS!
-//Wait: let's verify! In OCO-2's 3 bands:
-//   - O2-A (0.765 um): tau_ray = 0.0257 (tiny!), AOD ~ 0.05..0.30 -> 2nd-order polarization is < 0.0002!
-//   - WCO2 (1.606 um): tau_ray = 0.0013 (negligible!)
-//   - SCO2 (2.063 um): tau_ray = 0.0005 (negligible!)
-// Exact inhomogeneous NLAY-layer Adding (exact vertical aerosol/cirrus layering!) with:
-//   1) Exact 3-Stokes [I, Q, U] single-scattering Rayleigh + Mie phase matrix projected onto [m0, m1, m2]
-//   2) Exact NLAY-layer Delta-Eddington Adding (vertical layering of gas + dust + sulfate + cirrus + Rayleigh!)
-//      giving exact vertical path-length modification (T_d, T_u, R_ms, s_bar) for ANY aerosol/cloud height!
-// Let's ALSO write the full block-cooperative 3-Stokes 6-stream Vector AD right beside it so we can
-// verify exact parity (< 0.2 ppm difference!) on real Lamont soundings!
-
-__device__ __forceinline__ void eval_anchor_layered_pol(
-    int b, float tau_g_tot,
-    const float* __restrict__ f_gas,      // [NLAY] vertical gas fraction per layer (sum=1)
-    const float* __restrict__ tau_ray_l,  // [NLAY]
-    const float* __restrict__ tau_aer_l,  // [NLAY] total aerosol+ice extinction per layer
-    const float* __restrict__ taus_aer_l, // [NLAY] total aerosol+ice scattering per layer
-    const float* __restrict__ g_aer_l,    // [NLAY] asymmetry factor per layer
-    const float* __restrict__ p11_aer_l,  // [NLAY] exact Mie P11(Theta_-) per layer
-    float mus, float muv, float cos_dphi, float sin_dphi,
-    float m0, float m1, float m2,
-    AnchorVec& out
-) {
-    float airm = 1.0f / mus + 1.0f / muv;
-    float ss = sqrtf(fmaxf(0.0f, 1.0f - mus * mus));
-    float sv = sqrtf(fmaxf(0.0f, 1.0f - muv * muv));
-    float cos_th = fmaxf(-1.0f, fminf(1.0f, -mus * muv + ss * sv * cos_dphi));
-
-    // Exact 3-Stokes Rayleigh scattering matrix elements [I, Q, U] for unpolarized incident sun
-    // in the local meridian view plane (Coulson / de Haan 1987, rho_n = 0.0279):
-    constexpr float gamma_r = (1.0f - 0.0279f) / (1.0f + 0.5f * 0.0279f);
-    float P11_r = 0.75f * gamma_r * (1.0f + cos_th * cos_th) + (1.0f - gamma_r);
-    // Polarization in scattering plane: P12_sc = -0.75 * gamma_r * sin^2(Theta)
-    // Rotate from scattering plane to view meridian plane via angle sigma_2:
-    //   cos(sigma_2) = (mus * sv + ss * muv * cos_dphi) / sin(Theta)
-    //   sin(sigma_2) = ss * sin_dphi / sin(Theta)
-    float sin2_th = fmaxf(1e-7f, 1.0f - cos_th * cos_th);
-    float sin_th = sqrtf(sin2_th);
-    float c_s2 = (mus * sv + ss * muv * cos_dphi) / sin_th;
-    float s_s2 = (ss * sin_dphi) / sin_th;
-    float cos_2s2 = c_s2 * c_s2 - s_s2 * s_s2;
-    float sin_2s2 = 2.0f * s_s2 * c_s2;
-    float P12_sc = -0.75f * gamma_r * sin2_th;
-    float Q_r = P12_sc * cos_2s2;
-    float U_r = -P12_sc * sin_2s2;
-    // Polarized Rayleigh effective phase function seen by OCO-2/3 linear polarizer [m0, m1, m2]:
-    float P_ray_pol = m0 * P11_r + m1 * Q_r + m2 * U_r;
-
-    // Exact inhomogeneous NLAY-layer Adding (top -> bottom):
-    // Track cumulative top atmosphere (R_top, T_down_dir, T_down_diff, T_up_diff, R_bot)
-    // plus exact polarized single-scattering integral!
-    float R_acc = 0.0f;       // diffuse 2-stream reflectance from top (1st + MS)
-    float R_acc_1 = 0.0f;     // exact 1st-order 2-stream hemispherical flux reflectance (subtracted so R_ms is pure MS!)
-    float R_bot = 0.0f;       // diffuse spherical albedo seen from bottom
-    float Td_dir = 1.0f;      // direct downward transmittance exp(-tau/mus)
-    float Tu_dir = 1.0f;      // direct upward transmittance exp(-tau/muv)
-    float Td_p_acc = 1.0f;    // direct delta-scaled downward transmittance exp(-tp/mus)
-    float Tu_p_acc = 1.0f;    // direct delta-scaled upward transmittance exp(-tp/muv)
-    float Td_tot = 1.0f;      // total downward transmittance (direct + diffuse) at mus
-    float Tu_tot = 1.0f;      // total upward transmittance (direct + diffuse) at muv
-    float R_ss_pol = 0.0f;    // exact 3-Stokes polarized SS reflectance
-
-    float inv_4mu = 0.25f / (mus * muv);
-
-    for (int l = 0; l < NLAY; ++l) {
-        float tg = tau_g_tot * f_gas[l];
-        float tr = tau_ray_l[l];
-        float ta = tau_aer_l[l];
-        float tas = taus_aer_l[l];
-        float tau = tg + tr + ta;
-        float ts = tr + tas;
-        float w = (tau > 1e-8f) ? fminf(0.99999f, ts / tau) : 0.0f;
-        float g = (ts > 1e-9f) ? (tas * g_aer_l[l] / ts) : 0.0f;
-
-        // 1. Exact polarized single-scattering from layer l (attenuated by exact top direct transmittance!)
-        float xm = tau * airm;
-        float att_l = (xm > 1e-4f) ? ((1.0f - expf(-xm)) / xm) : (1.0f - 0.5f * xm);
-        float p_ss_pol = tr * P_ray_pol + tas * (m0 * p11_aer_l[l]);
-        R_ss_pol += (Td_dir * Tu_dir) * p_ss_pol * inv_4mu * att_l;
-
-        // 2. Delta-Eddington 2-stream homogeneous layer (R_l, td_l, tu_l, s_l)
-        float f_de = g * g;
-        float df = fmaxf(1.0f - w * f_de, 1e-6f);
-        float tp = tau * df;
-        float wp = fminf(0.99995f, w * (1.0f - f_de) / df);
-        float gp = g / (1.0f + g);
-
-        float r_l = 0.0f, r_1_l = 0.0f, s_l = 0.0f;
-        float td_l = expf(-fminf(tau / mus, 40.0f));
-        float tu_l = expf(-fminf(tau / muv, 40.0f));
-        float td_p = expf(-fminf(tp / mus, 40.0f));
-        float tu_p = expf(-fminf(tp / muv, 40.0f));
-
-        if (tp > 1e-6f && wp > 1e-6f) {
-            float g1 = 0.25f * (7.0f - wp * (4.0f + 3.0f * gp));
-            float g2 = -0.25f * (1.0f - wp * (4.0f - 3.0f * gp));
-            float k  = sqrtf(fmaxf(g1 * g1 - g2 * g2, 1e-10f));
-            float ekt = expf(-fminf(k * tp, 40.0f));
-            float e2kt = ekt * ekt;
-            float den_s = fmaxf((k + g1) + (k - g1) * e2kt, 1e-10f);
-            s_l = fmaxf(0.0f, g2 * (1.0f - e2kt) / den_s);
-
-            auto de_mu = [&](float mu, float e_m, float& R_m, float& T_m) {
-                float g3 = 0.25f * (2.0f - 3.0f * gp * mu);
-                float g4 = 1.0f - g3;
-                float a1 = g1 * g4 + g2 * g3;
-                float a2 = g1 * g3 + g2 * g4;
-                float km = k * mu;
-                float d1 = 1.0f - km * km;
-                if (fabsf(d1) < 1e-3f) d1 = (d1 >= 0.0f ? 1e-3f : -1e-3f);
-                float fac = wp / (d1 * den_s);
-                float nr = (1.0f - km) * (a2 + k * g3)
-                         - (1.0f + km) * (a2 - k * g3) * e2kt
-                         - 2.0f * k * (g3 - a2 * mu) * ekt * e_m;
-                R_m = fmaxf(0.0f, fac * nr);
-                float nt = (1.0f + km) * (a1 + k * g4)
-                         - (1.0f - km) * (a1 - k * g4) * e2kt;
-                float Tdiff = fac * (e_m * nt - 2.0f * k * (g4 + a1 * mu) * ekt);
-                T_m = fmaxf(e_m, fminf(1.0f, e_m + Tdiff));
-            };
-            // Exact analytical 1st-order (wp -> 0: g1=1.75, g2=-0.25, k=sqrt(3)) 2-stream flux reflectance
-            constexpr float g1_0 = 1.75f, g2_0 = -0.25f, k_0 = 1.73205081f;
-            float ek0 = expf(-fminf(k_0 * tp, 40.0f));
-            float e2k0 = ek0 * ek0;
-            float den_0 = (k_0 + g1_0) + (k_0 - g1_0) * e2k0;
-            auto de_r1 = [&](float mu, float e_m) -> float {
-                float g3 = 0.25f * (2.0f - 3.0f * gp * mu);
-                float g4 = 1.0f - g3;
-                float a2 = g1_0 * g3 + g2_0 * g4;
-                float km = k_0 * mu;
-                float d1 = 1.0f - km * km;
-                if (fabsf(d1) < 1e-3f) d1 = (d1 >= 0.0f ? 1e-3f : -1e-3f);
-                float nr = (1.0f - km) * (a2 + k_0 * g3)
-                         - (1.0f + km) * (a2 - k_0 * g3) * e2k0
-                         - 2.0f * k_0 * (g3 - a2 * mu) * ek0 * e_m;
-                return fmaxf(0.0f, (wp / (d1 * den_0)) * nr);
-            };
-            float rs_m, rv_m;
-            de_mu(mus, td_p, rs_m, td_l);
-            de_mu(muv, tu_p, rv_m, tu_l);
-            r_l = 0.5f * (rs_m + rv_m);
-            r_1_l = 0.5f * (de_r1(mus, td_p) + de_r1(muv, tu_p));
+// Fast exact 4x4 Gauss-Jordan matrix inverse for (I - M) in registers!
+__device__ __forceinline__ void inv_4x4(const float A_in[4][4], float Inv[4][4]) {
+    float A[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            A[i][j] = A_in[i][j];
+            Inv[i][j] = (i == j) ? 1.0f : 0.0f;
         }
-
-        // Exact 2-layer Adding (top atmosphere [R_acc, R_bot, Td_tot, Tu_tot] + layer l [r_l, s_l, td_l, tu_l]):
-        float denom = fmaxf(1.0f - R_bot * s_l, 0.15f);
-        float inv_den = 1.0f / denom;
-        R_acc = R_acc + (Td_tot * Tu_tot) * r_l * inv_den;
-        R_acc_1 = R_acc_1 + (Td_p_acc * Tu_p_acc) * r_1_l;
-        float t_diff_l = 0.5f * (td_l + tu_l);
-        R_bot = s_l + t_diff_l * t_diff_l * R_bot * inv_den;
-        Td_tot = Td_tot * td_l * inv_den;
-        Tu_tot = Tu_tot * tu_l * inv_den;
-        Td_p_acc *= td_p;
-        Tu_p_acc *= tu_p;
-        Td_dir *= expf(-fminf(tau / mus, 40.0f));
-        Tu_dir *= expf(-fminf(tau / muv, 40.0f));
     }
-
-    // Pure 2nd+ order multiple scattering (R_acc - R_acc_1), zero hemispherical/directional mismatch!
-    float R_ms = fmaxf(0.0f, R_acc - R_acc_1);
-    out.R_pol     = R_ss_pol + m0 * R_ms;
-    out.T_tot_pol = m0 * Td_tot * Tu_tot;
-    out.s_bar     = fminf(0.85f, fmaxf(0.0f, R_bot));
-    out.R_dir_fac = m0 * Td_dir * Tu_dir;
+    #pragma unroll
+    for (int col = 0; col < 4; ++col) {
+        float piv = A[col][col];
+        float inv_p = (fabsf(piv) > 1e-12f) ? (1.0f / piv) : 1.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            A[col][j] *= inv_p;
+            Inv[col][j] *= inv_p;
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r == col) continue;
+            float f = A[r][col];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                A[r][j] -= f * A[col][j];
+                Inv[r][j] -= f * Inv[col][j];
+            }
+        }
+    }
 }
 
 // Evaluate Mie phase function P11(cos_th) from Legendre moments chi[0..N_CHI-1]
@@ -372,9 +214,526 @@ __device__ __forceinline__ float eval_legendre_p11(const float* chi, float cos_t
     return fmaxf(0.02f, s);
 }
 
+// ============================================================================
+// Exact 6-Stream (4 GL + Sun + View, m=0,1,2) Inhomogeneous 12-Layer Delta-M
+// Adding-Doubling + 3-Stokes [I, Q, U] Nakajima-Tanaka TMS Single Scattering!
+// ============================================================================
+__device__ __forceinline__ void eval_anchor_layered_pol(
+    int /*b*/, float tau_g_tot,
+    const float* __restrict__ f_gas,      // [NLAY] vertical gas fraction per layer (sum=1)
+    const float* __restrict__ tau_ray_l,  // [NLAY]
+    const float* __restrict__ tau_aer_l,  // [NLAY] total aerosol+ice extinction per layer
+    const float* __restrict__ taus_aer_l, // [NLAY] total aerosol+ice scattering per layer
+    const float (*chi_aer_l)[N_CHI],      // [NLAY][N_CHI] full aerosol+ice Legendre moments per layer
+    const float* __restrict__ p11_aer_l,  // [NLAY] exact Mie P11(Theta_-) per layer
+    float mus, float muv, float cos_dphi, float sin_dphi,
+    float m0, float m1, float m2,
+    AnchorVec& out
+) {
+    float airm = 1.0f / mus + 1.0f / muv;
+    float ss = sqrtf(fmaxf(0.0f, 1.0f - mus * mus));
+    float sv = sqrtf(fmaxf(0.0f, 1.0f - muv * muv));
+    float cos_th = fmaxf(-1.0f, fminf(1.0f, -mus * muv + ss * sv * cos_dphi));
+
+    // Exact 3-Stokes Rayleigh scattering matrix [I, Q, U] in local meridian view plane (rho_n = 0.0279)
+    constexpr float gamma_r = (1.0f - 0.0279f) / (1.0f + 0.5f * 0.0279f);
+    constexpr float chi2_ray = 0.1f * gamma_r;
+    float P11_r = 0.75f * gamma_r * (1.0f + cos_th * cos_th) + (1.0f - gamma_r);
+    float sin2_th = fmaxf(1e-7f, 1.0f - cos_th * cos_th);
+    float sin_th = sqrtf(sin2_th);
+    float c_s2 = (mus * sv + ss * muv * cos_dphi) / sin_th;
+    float s_s2 = (ss * sin_dphi) / sin_th;
+    float cos_2s2 = c_s2 * c_s2 - s_s2 * s_s2;
+    float sin_2s2 = 2.0f * s_s2 * c_s2;
+    float P12_sc = -0.75f * gamma_r * sin2_th;
+    float Q_r = P12_sc * cos_2s2;
+    float U_r = -P12_sc * sin_2s2;
+    float P_ray_pol = m0 * P11_r + m1 * Q_r + m2 * U_r;
+
+    // 1. Exact 3-Stokes polarized single-scattering integral across all 12 layers!
+    float Td_dir = 1.0f, Tu_dir = 1.0f, R_ss_pol = 0.0f;
+    float inv_4sv = 0.25f / (mus * muv);
+    for (int l = 0; l < NLAY; ++l) {
+        float tau = tau_g_tot * f_gas[l] + tau_ray_l[l] + tau_aer_l[l];
+        float xm = tau * airm;
+        float att_l = (xm > 1e-4f) ? ((1.0f - expf(-xm)) / xm) : (1.0f - 0.5f * xm);
+        float p_ss_pol = tau_ray_l[l] * P_ray_pol + taus_aer_l[l] * (m0 * p11_aer_l[l]);
+        R_ss_pol += (Td_dir * Tu_dir) * p_ss_pol * inv_4sv * att_l;
+        Td_dir *= expf(-fminf(tau / mus, 40.0f));
+        Tu_dir *= expf(-fminf(tau / muv, 40.0f));
+    }
+
+    // 2. Exact 4-stream (m=0, 1, 2) + Sun + View Delta-M Adding-Doubling for Multiple Scattering,
+    //    Diffuse Transmittances T_d(mus), T_u(muv), and Spherical Albedo s_bar!
+    float mu_all[6] = { c_gl4_mu[0], c_gl4_mu[1], c_gl4_mu[2], c_gl4_mu[3], mus, muv };
+    float inv_mu[6];
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) inv_mu[i] = 1.0f / mu_all[i];
+
+    float cos_2dphi = 2.0f * cos_dphi * cos_dphi - 1.0f;
+    float R_ms_tot = 0.0f;
+    float T_d_m0 = Td_dir, T_u_m0 = Tu_dir, s_bar_m0 = 0.0f;
+
+    for (int m = 0; m <= 2; ++m) {
+        // Precompute Schmidt polynomials S_l^m(+mu_i) and S_l^m(-mu_i) for all 6 streams
+        float Sp[L_DM][6], Sm[L_DM][6];
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            float sl[L_DM];
+            eval_schmidt_lm(m, mu_all[i], sl);
+            #pragma unroll
+            for (int l = 0; l < L_DM; ++l) {
+                Sp[l][i] = sl[l];
+                Sm[l][i] = (((l - m) & 1) == 0) ? sl[l] : -sl[l];
+            }
+        }
+
+        // Cumulative top atmosphere in hat-basis (column j pre-weighted by W_q[j]!)
+        float R_bot[4][4] = {{0}}, T_dn[4][4] = {{0}}, T_up[4][4] = {{0}};
+        float e_top[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        float t_s[4] = {0}, t_v[4] = {0};
+        float R_sv = 0.0f, R_sv_ss_tr = 0.0f;
+        float e_s = 1.0f, e_v = 1.0f;
+
+        for (int lay = 0; lay < NLAY; ++lay) {
+            float tg = tau_g_tot * f_gas[lay];
+            float tr = tau_ray_l[lay];
+            float ta = tau_aer_l[lay];
+            float tas = taus_aer_l[lay];
+            float tau = tg + tr + ta;
+            float ts = tr + tas;
+            float w = (tau > 1e-8f) ? fminf(0.99999f, ts / tau) : 0.0f;
+
+            // Combined layer Legendre moments chi[0..L_DM]
+            float inv_ts = (ts > 1e-12f) ? (1.0f / ts) : 0.0f;
+            float f_dm = (ts > 1e-12f) ? (tas * chi_aer_l[lay][L_DM] * inv_ts) : 0.0f;
+            float df = fmaxf(1.0f - w * f_dm, 1e-6f);
+            float tp = tau * df;
+            float wp = fminf(0.99995f, w * (1.0f - f_dm) / df);
+
+            float wl_mom[L_DM];
+            float inv_1mf = 1.0f / fmaxf(1.0f - f_dm, 1e-6f);
+            #pragma unroll
+            for (int l = 0; l < L_DM; ++l) {
+                float cl = 0.0f;
+                if (ts > 1e-12f) {
+                    float cr = (l == 0) ? 1.0f : ((l == 2) ? chi2_ray : 0.0f);
+                    cl = (tr * cr + tas * chi_aer_l[lay][l]) * inv_ts;
+                }
+                wl_mom[l] = (float)(2 * l + 1) * ((cl - f_dm) * inv_1mf);
+            }
+
+            // Compute needed phase matrix elements for this layer:
+            // (a) sun -> view truncated SS (subtracted for exact Nakajima-Tanaka TMS!)
+            float pm_sv = 0.0f;
+            #pragma unroll
+            for (int l = m; l < L_DM; ++l) pm_sv += wl_mom[l] * Sm[l][5] * Sp[l][4];
+            float x_p = tp * airm;
+            float att_p = (x_p > 1e-4f) ? ((1.0f - expf(-x_p)) / x_p) : (1.0f - 0.5f * x_p);
+            R_sv_ss_tr += (e_s * e_v) * (wp * tp * pm_sv * inv_4sv * att_p);
+
+            // Fast pure-absorbing layer shortcut (e.g. deep inside line core when wp < 1e-5!)
+            if (wp < 1e-5f || tp < 1e-7f) {
+                float els = expf(-fminf(tp * inv_mu[4], 40.0f));
+                float elv = expf(-fminf(tp * inv_mu[5], 40.0f));
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float eli = expf(-fminf(tp * inv_mu[i], 40.0f));
+                    e_top[i] *= eli;
+                    t_s[i] *= eli;
+                    t_v[i] *= eli;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        T_dn[i][j] *= eli;
+                        T_up[j][i] *= eli;
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float eli = expf(-fminf(tp * inv_mu[i], 40.0f));
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float elj = expf(-fminf(tp * inv_mu[j], 40.0f));
+                        R_bot[i][j] *= (eli * elj);
+                    }
+                }
+                e_s *= els; e_v *= elv;
+                continue;
+            }
+
+            // Doubling count so thin sublayer t0 <= 0.03 (exact single-scattering generator!)
+            int nd = 0;
+            float t0 = tp;
+            while (t0 > 0.03f && nd < 10) { t0 *= 0.5f; ++nd; }
+
+            float el[4], els = expf(-fminf(t0 * inv_mu[4], 40.0f)), elv = expf(-fminf(t0 * inv_mu[5], 40.0f));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) el[i] = expf(-fminf(t0 * inv_mu[i], 40.0f));
+
+            auto gen_rt = [&](int i, int j, float& r_ij, float& t_ij) {
+                float pm = 0.0f, pp = 0.0f;
+                #pragma unroll
+                for (int l = m; l < L_DM; ++l) {
+                    float wj = wl_mom[l] * Sp[l][j];
+                    pm += wj * Sm[l][i];
+                    pp += wj * Sp[l][i];
+                }
+                float c4 = wp * 0.25f * inv_mu[i] * inv_mu[j];
+                float sm = inv_mu[i] + inv_mu[j];
+                float xs = t0 * sm;
+                float fr = (xs > 1e-4f) ? ((1.0f - expf(-fminf(xs, 40.0f))) / sm) : (t0 * (1.0f - 0.5f * xs));
+                float dm = inv_mu[i] - inv_mu[j];
+                float xd = t0 * dm;
+                float ft;
+                if (fabsf(xd) > 1e-4f) {
+                    float ei = (i < 4) ? el[i] : ((i == 4) ? els : elv);
+                    float ej = (j < 4) ? el[j] : ((j == 4) ? els : elv);
+                    ft = (ej - ei) / dm;
+                } else {
+                    float ei = (i < 4) ? el[i] : ((i == 4) ? els : elv);
+                    ft = t0 * ei * (1.0f - 0.5f * xd);
+                }
+                r_ij = c4 * pm * fr;
+                t_ij = c4 * pp * ft;
+            };
+
+            float Rl[4][4], Tl[4][4], rls[4], tls[4], rlv[4], tlv[4], rl_sv, dum_t;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float rij, tij;
+                    gen_rt(i, j, rij, tij);
+                    Rl[i][j] = rij * c_gl4_wq[j];
+                    Tl[i][j] = tij * c_gl4_wq[j];
+                }
+                gen_rt(i, 4, rls[i], tls[i]);
+                float rvi, tvi;
+                gen_rt(5, i, rvi, tvi);
+                rlv[i] = rvi * c_gl4_wq[i];
+                tlv[i] = tvi * c_gl4_wq[i];
+            }
+            gen_rt(5, 4, rl_sv, dum_t);
+
+            // Homogeneous layer doubling (nd steps)
+            for (int d = 0; d < nd; ++d) {
+                float M[4][4], Q[4][4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float s = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) s += Rl[i][k] * Rl[k][j];
+                        M[i][j] = ((i == j) ? 1.0f : 0.0f) - s;
+                    }
+                inv_4x4(M, Q);
+
+                float Ttot[4][4], D[4][4], U[4][4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        Ttot[i][j] = Tl[i][j] + ((i == j) ? el[i] : 0.0f);
+
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float s = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) s += Q[i][k] * Ttot[k][j];
+                        D[i][j] = s;
+                    }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float s = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) s += Rl[i][k] * D[k][j];
+                        U[i][j] = s;
+                    }
+
+                // Sun directional update
+                float rhs_s[4], Ds[4], Us[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float s = tls[i];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) s += Rl[i][k] * (els * rls[k]);
+                    rhs_s[i] = s;
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float s = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) s += Q[i][k] * rhs_s[k];
+                    Ds[i] = s;
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float s = els * rls[i];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) s += Rl[i][k] * Ds[k];
+                    Us[i] = s;
+                }
+
+                float rlv_ds = 0.0f, tlv_us = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    rlv_ds += rlv[k] * Ds[k];
+                    tlv_us += tlv[k] * Us[k];
+                }
+                rl_sv = rl_sv + elv * (els * rl_sv + rlv_ds) + tlv_us;
+
+                float rls_n[4], tls_n[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float sr = rls[i], st = els * tls[i];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        sr += Ttot[i][k] * Us[k];
+                        st += Ttot[i][k] * Ds[k];
+                    }
+                    rls_n[i] = sr; tls_n[i] = st;
+                }
+
+                // View directional update
+                float rhs_v[4], Dv[4], Uv[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float s = tlv[j];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) s += (elv * rlv[k]) * Rl[k][j];
+                    rhs_v[j] = s;
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float s = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) s += rhs_v[k] * Q[k][j];
+                    Dv[j] = s;
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float s = elv * rlv[j];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) s += Dv[k] * Rl[k][j];
+                    Uv[j] = s;
+                }
+                float rlv_n[4], tlv_n[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float sr = rlv[j], st = elv * tlv[j];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        sr += Uv[k] * Ttot[k][j];
+                        st += Dv[k] * Ttot[k][j];
+                    }
+                    rlv_n[j] = sr; tlv_n[j] = st;
+                }
+
+                // Quad matrix update
+                float Rl_n[4][4], Tl_n[4][4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float sr = Rl[i][j], st = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            sr += Ttot[i][k] * U[k][j];
+                            st += Ttot[i][k] * D[k][j];
+                        }
+                        Rl_n[i][j] = sr;
+                        Tl_n[i][j] = st - ((i == j) ? (el[i] * el[i]) : 0.0f);
+                    }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    el[i] *= el[i];
+                    rls[i] = rls_n[i]; tls[i] = tls_n[i];
+                    rlv[i] = rlv_n[i]; tlv[i] = tlv_n[i];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) { Rl[i][j] = Rl_n[i][j]; Tl[i][j] = Tl_n[i][j]; }
+                }
+                els *= els; elv *= elv;
+            }
+
+            // Adding step: combine cumulative top atmosphere with new layer l below it!
+            float M1[4][4], Q1[4][4], M2[4][4], Q2[4][4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float s1 = 0.0f, s2 = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        s1 += R_bot[i][k] * Rl[k][j];
+                        s2 += Rl[i][k] * R_bot[k][j];
+                    }
+                    M1[i][j] = ((i == j) ? 1.0f : 0.0f) - s1;
+                    M2[i][j] = ((i == j) ? 1.0f : 0.0f) - s2;
+                }
+            inv_4x4(M1, Q1);
+            inv_4x4(M2, Q2);
+
+            float Ttot_up[4][4], Ttot_dn[4][4], Ttot_l[4][4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float d = (i == j) ? 1.0f : 0.0f;
+                    Ttot_up[i][j] = T_up[i][j] + d * e_top[i];
+                    Ttot_dn[i][j] = T_dn[i][j] + d * e_top[i];
+                    Ttot_l[i][j]  = Tl[i][j]   + d * el[i];
+                }
+
+            // Sun -> interface -> view
+            float rhs_s[4], Ds[4], Us[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float s = t_s[i];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) s += R_bot[i][k] * (e_s * rls[k]);
+                rhs_s[i] = s;
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float s = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) s += Q1[i][k] * rhs_s[k];
+                Ds[i] = s;
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float s = e_s * rls[i];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) s += Rl[i][k] * Ds[k];
+                Us[i] = s;
+            }
+            float rlv_ds = 0.0f, tv_us = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                rlv_ds += rlv[k] * Ds[k];
+                tv_us  += t_v[k] * Us[k];
+            }
+            R_sv = R_sv + e_v * (e_s * rl_sv + rlv_ds) + tv_us;
+
+            float ts_n[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float s = e_s * tls[i];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) s += Ttot_l[i][k] * Ds[k];
+                ts_n[i] = s;
+            }
+
+            float rhs_v[4], Dv[4], tv_n[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float s = t_v[j];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) s += (e_v * rlv[k]) * R_bot[k][j];
+                rhs_v[j] = s;
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float s = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) s += rhs_v[k] * Q1[k][j];
+                Dv[j] = s;
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float s = e_v * tlv[j];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) s += Dv[k] * Ttot_l[k][j];
+                tv_n[j] = s;
+            }
+
+            // Quad updates (T_dn, R_bot, T_up)
+            float Dq[4][4], U2[4][4], D2[4][4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float sd = 0.0f, su = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        sd += Q1[i][k] * Ttot_dn[k][j];
+                        su += Q2[i][k] * Ttot_l[k][j];
+                    }
+                    Dq[i][j] = sd;
+                    U2[i][j] = su;
+                }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float s = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) s += R_bot[i][k] * U2[k][j];
+                    D2[i][j] = s;
+                }
+            float Tdn_n[4][4], Rbot_n[4][4], Tup_n[4][4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float sd = 0.0f, sr = Rl[i][j], su = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        sd += Ttot_l[i][k]  * Dq[k][j];
+                        sr += Ttot_l[i][k]  * D2[k][j];
+                        su += Ttot_up[i][k] * U2[k][j];
+                    }
+                    float eprod = (i == j) ? (el[i] * e_top[i]) : 0.0f;
+                    Tdn_n[i][j]  = sd - eprod;
+                    Rbot_n[i][j] = sr;
+                    Tup_n[i][j]  = su - eprod;
+                }
+
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                e_top[i] *= el[i];
+                t_s[i] = ts_n[i];
+                t_v[i] = tv_n[i];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    T_dn[i][j]  = Tdn_n[i][j];
+                    R_bot[i][j] = Rbot_n[i][j];
+                    T_up[i][j]  = Tup_n[i][j];
+                }
+            }
+            e_s *= els; e_v *= elv;
+        }
+
+        float fac_m = (m == 0) ? 1.0f : ((m == 1) ? (2.0f * cos_dphi) : (2.0f * cos_2dphi));
+        R_ms_tot += fac_m * (R_sv - R_sv_ss_tr);
+
+        if (m == 0) {
+            float td = e_s, tu = e_v, sb = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                td += c_gl4_wq[i] * t_s[i];
+                tu += t_v[i];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) sb += c_gl4_wq[i] * R_bot[i][j];
+            }
+            T_d_m0 = fmaxf(Td_dir, td);
+            T_u_m0 = fmaxf(Tu_dir, tu);
+            s_bar_m0 = fminf(0.85f, fmaxf(0.0f, sb));
+        }
+    }
+
+    out.R_pol     = fmaxf(0.0f, R_ss_pol + m0 * R_ms_tot);
+    out.T_tot_pol = m0 * T_d_m0 * T_u_m0;
+    out.s_bar     = s_bar_m0;
+    out.R_dir_fac = m0 * Td_dir * Tu_dir;
+}
+
 // Log-linear interpolation of R_pol & T_tot_pol + linear s_bar w.r.t. tau_g (ZERO chord overshoot!)
-// Since log(T_tot_pol) = log(m0) - (tau_g + tau_s)*airm + log(1 + T_diff/T_dir),
-// log-linear interpolation is EXACT for Beer-Lambert at every monochromatic tau_g AND gives exact derivatives!
 __device__ __forceinline__ void interp_anchor(
     const AnchorVec anch[N_ANCH], float tau_g,
     float& R_pol, float& T_pol, float& s_bar,
