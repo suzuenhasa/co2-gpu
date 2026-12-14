@@ -1,3 +1,10 @@
+> [!WARNING]
+> **Experimental GPU Acceleration Demo — Not a Source of Truth**
+>
+> This repository is a **research prototype and proof-of-concept demonstrating GPU/CUDA speedup potential**. It has **not** been formally validated for clinical, diagnostic, operational, or production scientific use — please **do not** use it as a sole source of truth or for medical, clinical, or mission-critical decisions.
+>
+> I'd love to explore **independent validation, edge-case testing, and comparisons against reference CPU pipelines** — if you're a domain expert or researcher interested in verifying or extending these results, please open an issue or PR!
+
 # co2-gpu
 
 Standalone C++/CUDA 3-band full-physics GPU retrieval engine for **NASA OCO-2 (v11.2r)** and **NASA OCO-3 (v11r)** Level-1B calibrated radiances (`O₂-A` 0.76 μm, `WCO₂` 1.61 μm, and `SCO₂` 2.06 μm — 3,048 spectral channels per sounding).
