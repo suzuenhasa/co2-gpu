@@ -99,7 +99,7 @@ __constant__ int c_ils_off[K_ILS] = {
 
 struct DevPhysicsBundle {
     int n_nu[3];
-    double nu0[3], dnu[3], wl_c[3], tau_ray_1atm[3];
+    float nu0[3], dnu[3], wl_c[3], tau_ray_1atm[3], nu0_over_dnu[3];
     int use_absco;      // 1 if built from NASA ABSCO v5.2 (no empirical O2 scale needed!), 0 if HITRAN Voigt
     float* p_grid;      // [NP_LUT] hPa
     float* t_ref;       // [NP_LUT] K
@@ -127,14 +127,21 @@ struct DevILS {
     uint8_t* bad[3];       // [8 * N_CHAN]
     float*   eof[3];       // [8 * K_EOF * N_CHAN] normalized EOF basis vectors (0 if disabled)
     int      has_eof;
+    int      sif_c0[8];    // O2-A 757.0-759.25 nm Fraunhofer pre-band channel range [c0..c1]
+    int      sif_c1[8];
 };
 
 struct DevSoundingIn {
     int   fp;               // footprint 0..7
     float sza, vza, saa, vaa;
+    float mus, muv, cos_dphi, sin_dphi; // host-precomputed geometry trig (zero device FP64!)
     float d_es;             // Earth-Sun distance [AU]
     float v_obs;            // satellite-ground Doppler velocity [m/s]
     float v_sun;            // sun-earth velocity [m/s]
+    float beta_sun;         // v_sun / c (host-precomputed)
+    float dopp_shift[3];    // fractional fine-grid index shift for v_obs per band (host-precomputed)
+    float land_frac;        // surface land fraction [0..100 %]
+    float wind_speed;       // 10m wind speed [m/s] from L2Met for Cox-Munk ocean glint BRDF
     float stokes[3][3];     // [band][m0, m1, m2]
     float ps_met_hpa;       // L2Met surface pressure [hPa]
     float t_lay[NLAY];      // L2Met layer midpoint temperatures [K]
@@ -731,6 +738,60 @@ __device__ __forceinline__ void eval_anchor_layered_pol(
     out.T_tot_pol = m0 * T_d_m0 * T_u_m0;
     out.s_bar     = s_bar_m0;
     out.R_dir_fac = m0 * Td_dir * Tu_dir;
+}
+
+// Polarized Cox-Munk rough-sea ocean glint BRDF (Cox & Munk 1954; Mishchenko & Travis 1997)
+// Projects exact water Fresnel reflection [R11, R12] onto OCO-2/OCO-3 linear polarizer [m0, m1, m2].
+// Returns:
+//   f_pol_ratio: polarized-to-unpolarized Fresnel projection ratio R_fres_pol / (m0 * R11)
+//   r_glint_est: prior unpolarized Cox-Munk glint BRDF reflectance at wind speed w [m/s]
+__device__ __forceinline__ void eval_coxmunk_glint_pol(
+    int b, float mus, float muv, float cos_dphi, float sin_dphi,
+    float m0, float m1, float m2, float wind_speed,
+    float& f_pol_ratio, float& r_glint_est
+) {
+    // Segelstein (1981) liquid water refractive indices at 0.765, 1.61, 2.06 um
+    const float nw_tab[3] = { 1.330f, 1.317f, 1.300f };
+    float n_w = nw_tab[b];
+
+    float ss = sqrtf(fmaxf(0.0f, 1.0f - mus * mus));
+    float sv = sqrtf(fmaxf(0.0f, 1.0f - muv * muv));
+    float cos_th = fmaxf(-1.0f, fminf(1.0f, -mus * muv + ss * sv * cos_dphi));
+    // Angle between surface->sun and surface->view is 2*omega; cos(2*omega) = -cos_th
+    float cos_2w = fmaxf(-1.0f, fminf(1.0f, -cos_th));
+    float cos_w  = sqrtf(fmaxf(1e-6f, 0.5f * (1.0f + cos_2w)));
+    float sin_w  = sqrtf(fmaxf(0.0f, 1.0f - cos_w * cos_w));
+
+    // Exact Fresnel reflection amplitudes (s = perpendicular, p = parallel to scattering plane)
+    float sin_t = sin_w / n_w;
+    float cos_t = sqrtf(fmaxf(1e-6f, 1.0f - sin_t * sin_t));
+    float r_s = (cos_w - n_w * cos_t) / fmaxf(cos_w + n_w * cos_t, 1e-6f);
+    float r_p = (n_w * cos_w - cos_t) / fmaxf(n_w * cos_w + cos_t, 1e-6f);
+    float R11 = 0.5f * (r_s * r_s + r_p * r_p);
+    float R12 = 0.5f * (r_p * r_p - r_s * r_s); // matches Rayleigh P12_sc sign convention!
+
+    // Exact rotation from scattering plane to local meridian view plane
+    float sin2_th = fmaxf(1e-7f, 1.0f - cos_th * cos_th);
+    float sin_th = sqrtf(sin2_th);
+    float c_s2 = (mus * sv + ss * muv * cos_dphi) / sin_th;
+    float s_s2 = (ss * sin_dphi) / sin_th;
+    float cos_2s2 = c_s2 * c_s2 - s_s2 * s_s2;
+    float sin_2s2 = 2.0f * s_s2 * c_s2;
+
+    float Q_f = R12 * cos_2s2;
+    float U_f = -R12 * sin_2s2;
+    float R_fres_pol = fmaxf(1e-6f, m0 * R11 + m1 * Q_f + m2 * U_f);
+    f_pol_ratio = fmaxf(0.08f, fminf(2.0f, R_fres_pol / fmaxf(m0 * R11, 1e-6f)));
+
+    // Isotropic Cox-Munk slope variance + Smith shadowing
+    float w_cl = fmaxf(0.5f, fminf(30.0f, wind_speed));
+    float sig2 = 0.003f + 0.00512f * w_cl;
+    float cos_b = fminf(1.0f, fmaxf(0.15f, (mus + muv) / (2.0f * cos_w)));
+    float cos2_b = cos_b * cos_b;
+    float tan2_b = fmaxf(0.0f, (1.0f / cos2_b) - 1.0f);
+    // Cox-Munk BRDF reflectance (pi * rho_glint)
+    float p_slope = expf(-fminf(tan2_b / sig2, 30.0f)) / (4.0f * mus * muv * cos2_b * cos2_b * sig2);
+    r_glint_est = fmaxf(0.01f, fminf(10.0f, R11 * p_slope));
 }
 
 // Log-linear interpolation of R_pol & T_tot_pol + linear s_bar w.r.t. tau_g (ZERO chord overshoot!)

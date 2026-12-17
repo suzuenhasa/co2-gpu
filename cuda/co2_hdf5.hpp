@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 #include "co2_rt_vector.cuh"
+#include "s5p_s3_vfd.hpp"
 
 namespace co2gpu {
 
@@ -84,6 +85,8 @@ struct HostILS {
     std::vector<uint8_t> bad[3];       // [8 * N_CHAN]
     std::vector<float>   eof[3];       // [8 * K_EOF * N_CHAN]
     int                  has_eof = 0;
+    int                  sif_c0[8] = {0};
+    int                  sif_c1[8] = {0};
     double wl_chan[3][8][N_CHAN];      // exact channel wavelength [um]
 };
 
@@ -243,10 +246,15 @@ inline void build_ils_stencils(
 
         for (int fp = 0; fp < 8; ++fp) {
             const double* c = &disp[(b * 8 + fp) * 6];
+            if (b == 0) { ils.sif_c0[fp] = N_CHAN; ils.sif_c1[fp] = -1; }
             for (int ch = 0; ch < N_CHAN; ++ch) {
                 double x = (double)(ch + 1); // exact 1-based OCO-2/3 sample index!
                 double wl = c[0] + x * (c[1] + x * (c[2] + x * (c[3] + x * (c[4] + x * c[5]))));
                 ils.wl_chan[b][fp][ch] = wl;
+                if (b == 0 && ch >= 28 && ch <= 160 && wl >= 0.7570 && wl <= 0.75925) {
+                    if (ch < ils.sif_c0[fp]) ils.sif_c0[fp] = ch;
+                    if (ch > ils.sif_c1[fp]) ils.sif_c1[fp] = ch;
+                }
                 double nu_c = 1e4 / wl; // cm^-1
 
                 int ic = (int)llround((nu_c - nu0) / dnu);
@@ -307,7 +315,7 @@ inline bool load_oco_granule(
     // 1. Optional L2Lite lookup by sounding_id
     std::unordered_map<int64_t, LiteRef> lite_map;
     if (!lite_path.empty()) {
-        hid_t fl = H5Fopen(lite_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        hid_t fl = s5p_s3::open_h5_readonly(lite_path);
         if (fl >= 0) {
             std::vector<int64_t> sids; std::vector<int32_t> qf, opm;
             std::vector<float> xc, xr, xa, ps, aod, fs, ao2, awc, asc;
@@ -347,8 +355,8 @@ inline bool load_oco_granule(
         }
     }
 
-    // 2. Open L1BSc & read headers + geometry
-    hid_t f1 = H5Fopen(l1b_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    // 2. Open L1BSc & read headers + geometry (supports local paths & zero-disk s3:// / https://!)
+    hid_t f1 = s5p_s3::open_h5_readonly(l1b_path);
     if (f1 < 0) { fprintf(stderr, "[ERR] Cannot open L1B %s\n", l1b_path.c_str()); return false; }
 
     std::vector<double> disp, ils_dl, ils_rr, snr_c;
@@ -384,14 +392,16 @@ inline bool load_oco_granule(
     h5_read_f64(f1, "SoundingMeasurements/rad_continuum_weak_co2", cont_wc, d);
     h5_read_f64(f1, "SoundingMeasurements/rad_continuum_strong_co2", cont_sc, d);
 
-    // 3. Open L2Met & read 72-level GEOS-5 meteorology
-    hid_t f2 = H5Fopen(met_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    // 3. Open L2Met & read 72-level GEOS-5 meteorology + 10m wind speed (for Cox-Munk ocean glint!)
+    hid_t f2 = s5p_s3::open_h5_readonly(met_path);
     if (f2 < 0) { fprintf(stderr, "[ERR] Cannot open L2Met %s\n", met_path.c_str()); H5Fclose(f1); return false; }
-    std::vector<float> ps_met, p72_met, t72_met, q72_met;
+    std::vector<float> ps_met, p72_met, t72_met, q72_met, wind_u, wind_v;
     h5_read_f32(f2, "Meteorology/surface_pressure_met", ps_met, d);
     h5_read_f32(f2, "Meteorology/vector_pressure_levels_met", p72_met, d);
     h5_read_f32(f2, "Meteorology/temperature_profile_met", t72_met, d);
     h5_read_f32(f2, "Meteorology/specific_humidity_profile_met", q72_met, d);
+    bool has_wind = h5_read_f32(f2, "Meteorology/windspeed_u_met", wind_u, d)
+                 && h5_read_f32(f2, "Meteorology/windspeed_v_met", wind_v, d);
     H5Fclose(f2);
 
     // 4. Select soundings (either matched to L2Lite QF=0/all or pure-L1B cloud/albedo screen!)
@@ -409,12 +419,15 @@ inline bool load_oco_granule(
             double sza = sza_a[idx], vza = vza_a[idx];
             if (!std::isfinite(sza) || sza > 75.0 || vza > 65.0) continue;
 
-            // Pure-L1B cloud/dark-water pre-screen (uses ONLY continuum brightness ratios!)
+            // Pure-L1B cloud/dark-water pre-screen (supports both clear land AND Cox-Munk ocean glint!)
             double mus = cos(sza * 0.017453292519943295);
             double d_es = des_a[idx] / 149597870700.0;
             double alb_o2_est = (cont_o2[idx] * M_PI * d_es * d_es) / (0.5 * 4.772e21 * std::max(mus, 0.15));
             double alb_sc_est = (cont_sc[idx] * M_PI * d_es * d_es) / (0.5 * 1.071e21 * std::max(mus, 0.15));
-            bool l1b_clear = (alb_o2_est > 0.05 && alb_o2_est < 0.68 && alb_sc_est > 0.025 && (alb_sc_est / std::max(alb_o2_est, 1e-4)) > 0.12);
+            bool is_ocean_s = (lf_a[idx] < 5.0);
+            bool l1b_clear = is_ocean_s
+                ? (alb_o2_est > 0.025 && alb_o2_est < 10.0 && alb_sc_est > 0.015 && (alb_sc_est / std::max(alb_o2_est, 1e-4)) > 0.22)
+                : (alb_o2_est > 0.05 && alb_o2_est < 0.68 && alb_sc_est > 0.025 && (alb_sc_est / std::max(alb_o2_est, 1e-4)) > 0.12);
 
             auto it = lite_map.find(sid_all[idx]);
             bool in_lite_qf0 = (it != lite_map.end() && it->second.qf == 0);
@@ -528,9 +541,24 @@ inline bool load_oco_granule(
         in.vza = (float)vza_a[idx];
         in.saa = (float)saa_a[idx];
         in.vaa = (float)vaa_a[idx];
+        constexpr double D2R_H = 0.017453292519943295;
+        constexpr double C_LIGHT_H = 299792458.0;
+        in.mus = (float)std::max(0.15, cos(sza_a[idx] * D2R_H));
+        in.muv = (float)std::max(0.15, cos(vza_a[idx] * D2R_H));
+        double dphi_h = (vaa_a[idx] - saa_a[idx] - 180.0) * D2R_H;
+        in.cos_dphi = (float)cos(dphi_h);
+        in.sin_dphi = (float)sin(dphi_h);
         in.d_es = (float)(des_a[idx] / 149597870700.0);
         in.v_obs = (float)vobs_a[idx];
         in.v_sun = (float)vsun_a[idx];
+        in.beta_sun = (float)(vsun_a[idx] / C_LIGHT_H);
+        for (int b = 0; b < 3; ++b) {
+            double nu_mid = B.nu0[b] + 0.5 * B.n_nu[b] * B.dnu[b];
+            in.dopp_shift[b] = (float)(-nu_mid * (vobs_a[idx] / C_LIGHT_H) / B.dnu[b]);
+        }
+        in.land_frac = (float)lf_a[idx];
+        in.wind_speed = (has_wind && (size_t)idx < wind_u.size() && std::isfinite(wind_u[idx]) && std::isfinite(wind_v[idx]))
+            ? hypotf(wind_u[idx], wind_v[idx]) : 6.0f;
         for (int b = 0; b < 3; ++b) {
             for (int k = 0; k < 3; ++k) {
                 in.stokes[b][k] = (float)stokes_a[((size_t)idx * 3 + b) * 4 + k];

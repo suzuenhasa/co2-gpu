@@ -28,6 +28,7 @@
 #include <vector>
 #include "co2_rt_vector.cuh"
 #include "co2_hdf5.hpp"
+#include "df64.cuh"
 
 using namespace co2gpu;
 
@@ -67,8 +68,9 @@ struct SoundingWork {
     //   9: dR/dx7 (log_aod_sulf)
     //  10: dR/dx8 (log_aod_ice)
     float hi_buf[12][MAX_NU]; // [0..10] + [11]=dR/dx9 (SIF)
-    // Per-band convolved weighted residual & 19-col Jacobian for zero-atomic FP64 normal equations!
+    // Per-band convolved weighted residual & NX-col Jacobian for zero-atomic df64 normal equations!
     float j_ch[NX + 1][N_CHAN]; // [0..NX-1]=J_weighted, [NX]=r_weighted
+    df64  H_mat[NX][NX];        // normal matrix kept in global scratch to cut shared memory & boost occupancy!
 };
 
 struct DevSoundingOut {
@@ -170,36 +172,56 @@ __device__ __forceinline__ void build_band_scat_profile(
     }
 }
 
-// Cholesky solver for symmetric positive-definite NX x NX matrix in FP64 (lane 0)
-__device__ bool solve_chol_nx(double A[NX][NX], const double b[NX], double x[NX]) {
-    double L[NX][NX];
-    for (int i = 0; i < NX; ++i) {
-        for (int j = 0; j <= i; ++j) {
-            double s = A[i][j];
-            for (int k = 0; k < j; ++k) s -= L[i][k] * L[j][k];
-            if (i == j) {
-                if (s <= 1e-18 || !isfinite(s)) return false;
-                L[i][j] = sqrt(s);
-            } else {
-                L[i][j] = s / L[j][j];
+// Parallel block-cooperative Cholesky solver for SPD NX x NX matrix in Dekker-Knuth df64 (FP64_OPS = 0!)
+// Operates in-place on shared s_A[NX][NX] (lower triangle becomes L) and writes solution to s_dx[NX].
+__device__ __noinline__ bool solve_chol_nx_block(df64 s_A[NX][NX], const df64 s_b[NX], df64 s_dx[NX], int& s_ok, int tid) {
+    if (tid == 0) s_ok = 1;
+    __syncthreads();
+    #pragma unroll 1
+    for (int k = 0; k < NX; ++k) {
+        if (tid == 0) {
+            df64 diag = s_A[k][k];
+            if (diag.hi <= 1e-18f || !isfinite(diag.hi)) s_ok = 0;
+            else s_A[k][k] = df64_sqrt(diag);
+        }
+        __syncthreads();
+        if (!s_ok) return false;
+        df64 lkk = s_A[k][k];
+        if (tid > k && tid < NX) {
+            s_A[tid][k] = df64_div(s_A[tid][k], lkk);
+        }
+        __syncthreads();
+        if (tid > k && tid < NX) {
+            df64 lik = s_A[tid][k];
+            #pragma unroll 1
+            for (int j = k + 1; j <= tid; ++j) {
+                s_A[tid][j] = df64_sub(s_A[tid][j], df64_mul(lik, s_A[j][k]));
             }
         }
+        __syncthreads();
     }
-    double y[NX];
-    for (int i = 0; i < NX; ++i) {
-        double s = b[i];
-        for (int k = 0; k < i; ++k) s -= L[i][k] * y[k];
-        y[i] = s / L[i][i];
+    if (tid == 0) {
+        df64 y[NX];
+        #pragma unroll 1
+        for (int i = 0; i < NX; ++i) {
+            df64 s = s_b[i];
+            #pragma unroll 1
+            for (int k = 0; k < i; ++k) s = df64_sub(s, df64_mul(s_A[i][k], y[k]));
+            y[i] = df64_div(s, s_A[i][i]);
+        }
+        #pragma unroll 1
+        for (int i = NX - 1; i >= 0; --i) {
+            df64 s = y[i];
+            #pragma unroll 1
+            for (int k = i + 1; k < NX; ++k) s = df64_sub(s, df64_mul(s_A[k][i], s_dx[k]));
+            s_dx[i] = df64_div(s, s_A[i][i]);
+        }
     }
-    for (int i = NX - 1; i >= 0; --i) {
-        double s = y[i];
-        for (int k = i + 1; k < NX; ++k) s -= L[k][i] * x[k];
-        x[i] = s / L[i][i];
-    }
+    __syncthreads();
     return true;
 }
 
-__device__ __forceinline__ void clamp_co2_state(float x[NX]) {
+__device__ __forceinline__ void clamp_co2_state(float x[NX], bool is_ocean) {
     x[0] = fmaxf(0.80f, fminf(1.30f, x[0]));    // XCO2 in [320 .. 520 ppm]
     x[1] = fmaxf(-0.12f, fminf(0.12f, x[1]));   // CO2 grad in [-48 .. +48 ppm]
     x[2] = fmaxf(-45.0f, fminf(45.0f, x[2]));   // dPsurf in [-45 .. +45 hPa]
@@ -210,13 +232,73 @@ __device__ __forceinline__ void clamp_co2_state(float x[NX]) {
     x[7] = fmaxf(-6.9f, fminf(0.5f, x[7]));     // log(AOD_sulf)
     x[8] = fmaxf(-7.6f, fminf(0.3f, x[8]));     // log(AOD_ice)
     x[9] = fmaxf(0.0f, fminf(0.020f, x[9]));    // SIF_757 (0..2% of F_sun*mus/pi, physically bounded!)
+    float a0_max = is_ocean ? 12.0f : 1.20f;
+    float a1_lim = is_ocean ? 1.50f : 0.30f;
+    float a2_lim = is_ocean ? 0.80f : 0.20f;
     for (int b = 0; b < 3; ++b) {
         int o = 10 + 3 * b;
-        x[o]     = fmaxf(0.005f, fminf(1.20f, x[o]));     // a0
-        x[o + 1] = fmaxf(-0.30f, fminf(0.30f, x[o + 1])); // a1
-        x[o + 2] = fmaxf(-0.20f, fminf(0.20f, x[o + 2])); // a2
+        x[o]     = fmaxf(0.005f, fminf(a0_max, x[o]));
+        x[o + 1] = fmaxf(-a1_lim, fminf(a1_lim, x[o + 1]));
+        x[o + 2] = fmaxf(-a2_lim, fminf(a2_lim, x[o + 2]));
     }
     for (int j = 19; j < NX; ++j) x[j] = fmaxf(-25.0f, fminf(25.0f, x[j]));
+}
+
+// Out-of-line 3x3 df64 linear least-squares solver for 757 nm Fe I Fraunhofer SIF pre-retrieval
+// (keeps main kernel register count low for maximum RTX 2070 SM occupancy!)
+__device__ __noinline__ float solve_sif_3x3_df64(const float* fn_arr, const float* yn_arr, int c0, int c1, float m0) {
+    int n_win = c1 - c0 + 1;
+    df64 M3[3][3], b3[3];
+    #pragma unroll 1
+    for (int r = 0; r < 3; ++r) {
+        b3[r] = df64_from_float(0.0f);
+        #pragma unroll 1
+        for (int col = 0; col < 3; ++col) M3[r][col] = df64_from_float(0.0f);
+    }
+    float cmid = 0.5f * (float)(c0 + c1);
+    float inv_h = 2.0f / fmaxf((float)(c1 - c0), 1.0f);
+    int n_ok = 0;
+    #pragma unroll 1
+    for (int k = 0; k < n_win; ++k) {
+        float fn = fn_arr[k];
+        if (fn <= 0.0f) continue;
+        float yn = yn_arr[k];
+        float u = ((float)(c0 + k) - cmid) * inv_h;
+        float phi[3] = { fn, fn * u, 1.0f };
+        #pragma unroll 1
+        for (int r = 0; r < 3; ++r) {
+            b3[r] = df64_kahan_ff(b3[r], phi[r], yn);
+            #pragma unroll 1
+            for (int col = 0; col < 3; ++col) {
+                M3[r][col] = df64_kahan_ff(M3[r][col], phi[r], phi[col]);
+            }
+        }
+        n_ok++;
+    }
+    if (n_ok < 15) return 0.002f;
+    #pragma unroll 1
+    for (int r = 0; r < 3; ++r) {
+        b3[r] = df64_renorm(b3[r]);
+        #pragma unroll 1
+        for (int col = 0; col < 3; ++col) M3[r][col] = df64_renorm(M3[r][col]);
+    }
+    M3[2][2] = df64_add(M3[2][2], df64_from_float(1e-6f));
+    #pragma unroll 1
+    for (int p = 0; p < 3; ++p) {
+        if (fabsf(M3[p][p].hi) < 1e-12f) return 0.002f;
+        df64 piv = M3[p][p];
+        #pragma unroll 1
+        for (int r = p + 1; r < 3; ++r) {
+            df64 f = df64_div(M3[r][p], piv);
+            #pragma unroll 1
+            for (int col = p; col < 3; ++col) M3[r][col] = df64_sub(M3[r][col], df64_mul(f, M3[p][col]));
+            b3[r] = df64_sub(b3[r], df64_mul(f, b3[p]));
+        }
+    }
+    if (fabsf(M3[2][2].hi) <= 1e-12f) return 0.002f;
+    float fs_n = df64_to_float(df64_div(b3[2], M3[2][2]));
+    float sif_est = fs_n / fmaxf(0.1f, m0);
+    return isfinite(sif_est) ? fmaxf(0.0f, fminf(0.012f, sif_est)) : 0.002f;
 }
 
 __global__ void co2_retrieve_kernel(
@@ -238,17 +320,26 @@ __global__ void co2_retrieve_kernel(
     const float* y_obs = rad_obs_all + (size_t)sid * 3 * N_CHAN;
     const float* y_sig = rad_sig_all + (size_t)sid * 3 * N_CHAN;
 
-    constexpr float D2R = 0.017453292519943295f;
-    constexpr float PI  = 3.14159265358979323846f;
-    constexpr float C_LIGHT = 299792458.0f;
+    constexpr float PI = 3.14159265358979323846f;
 
-    float mus = fmaxf(0.15f, cosf(S.sza * D2R));
-    float muv = fmaxf(0.15f, cosf(S.vza * D2R));
-    float dphi = (S.vaa - S.saa - 180.0f) * D2R;
-    float cos_dphi = cosf(dphi), sin_dphi = sinf(dphi);
+    float mus = S.mus;
+    float muv = S.muv;
+    float cos_dphi = S.cos_dphi, sin_dphi = S.sin_dphi;
     float ss = sqrtf(fmaxf(0.0f, 1.0f - mus * mus));
     float sv = sqrtf(fmaxf(0.0f, 1.0f - muv * muv));
     float cos_th = fmaxf(-1.0f, fminf(1.0f, -mus * muv + ss * sv * cos_dphi));
+    float airm = 1.0f / mus + 1.0f / muv;
+    bool is_ocean = (S.land_frac < 5.0f);
+    float f_pol_glint[3] = { 1.0f, 1.0f, 1.0f };
+    float r_glint_prior[3] = { 0.25f, 0.22f, 0.12f };
+    if (is_ocean) {
+        #pragma unroll
+        for (int b = 0; b < 3; ++b) {
+            eval_coxmunk_glint_pol(b, mus, muv, cos_dphi, sin_dphi,
+                                   S.stokes[b][0], S.stokes[b][1], S.stokes[b][2],
+                                   S.wind_speed, f_pol_glint[b], r_glint_prior[b]);
+        }
+    }
 
     float ps_met = S.ps_met_hpa; // hPa
     // Hydrostatic dry-air layer column prefactor [molec / cm^2 per hPa]:
@@ -300,14 +391,13 @@ __global__ void co2_retrieve_kernel(
     float inv_dPs = 1.0f / 15.0f;
     float inv_dT  = 1.0f / 8.0f;
 
-    // Band 0 (O2-A) fine grid precomputation
+    // Band 0 (O2-A) fine grid precomputation (pure FP32 Doppler shift — zero FP64!)
     int N0 = B.n_nu[0];
     float sol_scale = mus / (PI * S.d_es * S.d_es);
+    float beta_s = S.beta_sun;
+    float r0_nu = B.nu0_over_dnu[0];
     for (int i = tid; i < N0; i += BLOCK_THREADS) {
-        // Doppler-shifted solar spectrum (v_sun)
-        double nu_i = B.nu0[0] + i * B.dnu[0];
-        double nu_s = nu_i * (1.0 + (double)S.v_sun / C_LIGHT);
-        float fi = (float)((nu_s - B.nu0[0]) / B.dnu[0]);
+        float fi = (float)i + (r0_nu + (float)i) * beta_s;
         int i0 = max(0, min(N0 - 2, (int)floorf(fi)));
         float frac = fmaxf(0.0f, fminf(1.0f, fi - i0));
         W.sol_fac[0][i] = ((1.0f - frac) * B.solar[0][i0] + frac * B.solar[0][i0 + 1]) * sol_scale;
@@ -338,10 +428,9 @@ __global__ void co2_retrieve_kernel(
 
     // Band 1 (WCO2) fine grid precomputation
     int N1 = B.n_nu[1];
+    float r1_nu = B.nu0_over_dnu[1];
     for (int i = tid; i < N1; i += BLOCK_THREADS) {
-        double nu_i = B.nu0[1] + i * B.dnu[1];
-        double nu_s = nu_i * (1.0 + (double)S.v_sun / C_LIGHT);
-        float fi = (float)((nu_s - B.nu0[1]) / B.dnu[1]);
+        float fi = (float)i + (r1_nu + (float)i) * beta_s;
         int i0 = max(0, min(N1 - 2, (int)floorf(fi)));
         float frac = fmaxf(0.0f, fminf(1.0f, fi - i0));
         W.sol_fac[1][i] = ((1.0f - frac) * B.solar[1][i0] + frac * B.solar[1][i0 + 1]) * sol_scale;
@@ -375,10 +464,9 @@ __global__ void co2_retrieve_kernel(
 
     // Band 2 (SCO2) fine grid precomputation
     int N2 = B.n_nu[2];
+    float r2_nu = B.nu0_over_dnu[2];
     for (int i = tid; i < N2; i += BLOCK_THREADS) {
-        double nu_i = B.nu0[2] + i * B.dnu[2];
-        double nu_s = nu_i * (1.0 + (double)S.v_sun / C_LIGHT);
-        float fi = (float)((nu_s - B.nu0[2]) / B.dnu[2]);
+        float fi = (float)i + (r2_nu + (float)i) * beta_s;
         int i0 = max(0, min(N2 - 2, (int)floorf(fi)));
         float frac = fmaxf(0.0f, fminf(1.0f, fi - i0));
         W.sol_fac[2][i] = ((1.0f - frac) * B.solar[2][i0] + frac * B.solar[2][i0 + 1]) * sol_scale;
@@ -407,13 +495,62 @@ __global__ void co2_retrieve_kernel(
     __syncthreads();
 
     // ------------------------------------------------------------------------
-    // STEP 2: Smart initial guess from continuum radiances + physical priors
+    // STEP 1.5 & 2: 757 nm Fraunhofer In-Filling SIF Pre-Retrieval + Smart Init
     // ------------------------------------------------------------------------
     __shared__ float s_x[NX], s_xt[NX], s_lam;
-    __shared__ double s_H[NX][NX], s_g[NX], s_cost;
-    __shared__ int s_done;
+    __shared__ df64  s_A[NX][NX], s_g[NX], s_dx[NX], s_cost;
+    __shared__ int   s_done, s_chol_ok;
     __shared__ float s_cont_sol[3]; // band-center solar factor for SIF & albedo normalization
     __shared__ float s_dopp_shift[3]; // fractional fine-grid index shift for satellite Doppler v_obs!
+    __shared__ float s_sif_pre;       // independent 757 nm Fraunhofer SIF pre-retrieval!
+
+    if (tid == 0) {
+        for (int b = 0; b < 3; ++b) {
+            s_cont_sol[b] = W.sol_fac[b][B.n_nu[b] / 2];
+            s_dopp_shift[b] = S.dopp_shift[b];
+        }
+        s_sif_pre = is_ocean ? 0.0f : 0.002f;
+    }
+    __syncthreads();
+
+    // Independent 757.0-759.25 nm Fe I Fraunhofer line in-filling SIF pre-retrieval (land only, zero O2-A coupling!)
+    if (!is_ocean) {
+        int c0 = ILS.sif_c0[S.fp], c1 = ILS.sif_c1[S.fp];
+        if (c1 > c0 + 12) {
+            float shf = s_dopp_shift[0];
+            int sh_i = (int)floorf(shf);
+            float sh_f = shf - sh_i;
+            const int* sidx = ILS.start_idx[0] + S.fp * N_CHAN;
+            const float* wt = ILS.weights[0] + S.fp * N_CHAN * K_ILS;
+            const uint8_t* bad = ILS.bad[0] + S.fp * N_CHAN;
+            float inv_cs = 1.0f / fmaxf(s_cont_sol[0], 1e10f);
+            // Convolve solar spectrum onto Fraunhofer micro-window channels [c0..c1]
+            int n_win = c1 - c0 + 1;
+            for (int k = tid; k < n_win; k += BLOCK_THREADS) {
+                int c = c0 + k;
+                float sig = y_sig[c];
+                if (bad[c] || sig > 1e25f) { W.hi_buf[0][k] = -1.0f; continue; }
+                int ic = sidx[c] + sh_i;
+                const float* wc = wt + c * K_ILS;
+                float f_conv = 0.0f;
+                for (int j = 0; j < K_ILS; ++j) {
+                    float wk = wc[j];
+                    if (wk == 0.0f) continue;
+                    int idx0 = max(0, min(N0 - 2, ic + c_ils_off[j]));
+                    float v = (1.0f - sh_f) * W.sol_fac[0][idx0] + sh_f * W.sol_fac[0][idx0 + 1];
+                    f_conv = fmaf(wk, v, f_conv);
+                }
+                W.hi_buf[0][k] = f_conv * inv_cs;
+                W.hi_buf[1][k] = y_obs[c] * inv_cs;
+            }
+            __syncthreads();
+            // Solve 3x3 linear least-squares y_n = (p0 + p1*u)*f_n + fs_n on thread 0 in df64
+            if (tid == 0) {
+                s_sif_pre = solve_sif_3x3_df64(W.hi_buf[0], W.hi_buf[1], c0, c1, S.stokes[0][0]);
+            }
+            __syncthreads();
+        }
+    }
 
     if (tid == 0) {
         const float x_pr[NX] = {
@@ -426,7 +563,7 @@ __global__ void co2_retrieve_kernel(
             0.80f,  // p_dust / Ps
            -3.0f,   // log_aod_sulf (~0.050 dominant continental fine mode)
            -6.5f,   // log_aod_ice  (~0.0015 clear-sky cirrus prior)
-            0.002f, // sif_757
+            s_sif_pre, // sif_757 initialized from 757 nm Fraunhofer in-filling!
             0.25f, 0.0f, 0.0f, // alb O2A
             0.22f, 0.0f, 0.0f, // alb WCO2
             0.12f, 0.0f, 0.0f, // alb SCO2
@@ -435,53 +572,55 @@ __global__ void co2_retrieve_kernel(
             0.0f, 0.0f, 0.0f   // SCO2 EOFs
         };
         for (int j = 0; j < NX; ++j) s_x[j] = x_pr[j];
-        // Estimate initial albedos directly from continuum radiances!
+        // Estimate initial albedos (or ocean Cox-Munk glint scale) directly from continuum radiances!
         for (int b = 0; b < 3; ++b) {
-            s_cont_sol[b] = W.sol_fac[b][B.n_nu[b] / 2];
-            double nu_mid = B.nu0[b] + 0.5 * B.n_nu[b] * B.dnu[b];
-            // nu_earth = nu_obs * (1 - v_obs / c) => fine-grid index shift = -nu_mid * (v_obs/c) / dnu
-            s_dopp_shift[b] = (float)(-nu_mid * ((double)S.v_obs / C_LIGHT) / B.dnu[b]);
-
             float rmax = 0.0f;
             for (int c = 40; c < 970; c += 8) {
                 float rv = y_obs[b * N_CHAN + c];
                 if (isfinite(rv) && rv > rmax) rmax = rv;
             }
             float m0 = fmaxf(0.1f, S.stokes[b][0]);
-            float a0 = fmaxf(0.02f, fminf(0.85f, rmax / fmaxf(m0 * s_cont_sol[b], 1e10f)));
-            s_x[10 + 3 * b] = a0;
+            if (is_ocean) {
+                float a0 = fmaxf(0.01f, fminf(10.0f, rmax / fmaxf(m0 * f_pol_glint[b] * s_cont_sol[b], 1e10f)));
+                s_x[10 + 3 * b] = a0;
+            } else {
+                float a0 = fmaxf(0.02f, fminf(0.85f, rmax / fmaxf(m0 * s_cont_sol[b], 1e10f)));
+                s_x[10 + 3 * b] = a0;
+            }
         }
         s_lam = 1e-2f;
         s_done = 0;
     }
     __syncthreads();
 
-    // Prior mean & inverse variance 1/sigma^2 (ACOS v11 physical priors on Ps/T/aerosol; unregularized CO2/albedo)
+    // Prior mean & inverse variance 1/sigma^2 (ACOS v11 physical priors on Ps/T/aerosol; Fraunhofer SIF anchor!)
     const float x_prior[NX] = {
         1.060f, 0.0f, 0.0f, 0.0f, 0.0f,
-       -4.4f, 0.80f, -3.0f, -6.5f, 0.002f,
-        0.25f, 0.0f, 0.0f,
-        0.22f, 0.0f, 0.0f,
-        0.12f, 0.0f, 0.0f,
+       -4.4f, 0.80f, -3.0f, -6.5f, s_sif_pre,
+        is_ocean ? r_glint_prior[0] : 0.25f, 0.0f, 0.0f,
+        is_ocean ? r_glint_prior[1] : 0.22f, 0.0f, 0.0f,
+        is_ocean ? r_glint_prior[2] : 0.12f, 0.0f, 0.0f,
         0.0f, 0.0f, 0.0f,
         0.0f, 0.0f, 0.0f,
         0.0f, 0.0f, 0.0f
     };
-    const double eof_inv_sa2 = ILS.has_eof ? (1.0 / (5.0 * 5.0)) : 1e6;
-    const double inv_sa2[NX] = {
-        1.0 / (0.15 * 0.15),     // xco2_scale (sigma = 60 ppm -> practically unregularized!)
-        1.0 / (0.015 * 0.015),   // co2_grad   (sigma = 6 ppm vertical tilt, ACOS-consistent)
-        1.0 / (2.5 * 2.5),       // d_psurf    (sigma = 2.5 hPa vs GEOS-5 FP-IT Met)
-        1.0 / (1.5 * 1.5),       // d_temp     (sigma = 1.5 K vs GEOS-5 Met, matches ACOS v11!)
-        1.0 / (0.6 * 0.6),       // log_h2o
-        1.0 / (0.8 * 0.8),       // log_aod_dust (clear-sky coarse dust prior ~0.012)
-        1.0 / (0.25 * 0.25),     // p_dust
-        1.0 / (0.9 * 0.9),       // log_aod_sulf (continental fine mode prior ~0.050)
-        1.0 / (0.7 * 0.7),       // log_aod_ice (tight clear-sky cirrus prior)
-        1.0 / (0.0005 * 0.0005), // sif_757
-        0.01, 1.0, 4.0,          // O2A albedo
-        0.01, 1.0, 4.0,          // WCO2 albedo
-        0.01, 1.0, 4.0,          // SCO2 albedo
+    const float eof_inv_sa2 = ILS.has_eof ? (1.0f / (5.0f * 5.0f)) : 1e6f;
+    const float sif_inv_sa2 = is_ocean ? (1.0f / (0.0002f * 0.0002f)) : (1.0f / (0.0008f * 0.0008f));
+    const float a0_inv_sa2  = is_ocean ? 0.001f : 0.01f;
+    const float inv_sa2[NX] = {
+        1.0f / (0.15f * 0.15f),     // xco2_scale (sigma = 60 ppm -> practically unregularized!)
+        1.0f / (0.015f * 0.015f),   // co2_grad   (sigma = 6 ppm vertical tilt, ACOS-consistent)
+        1.0f / (2.5f * 2.5f),       // d_psurf    (sigma = 2.5 hPa vs GEOS-5 FP-IT Met)
+        1.0f / (1.5f * 1.5f),       // d_temp     (sigma = 1.5 K vs GEOS-5 Met, matches ACOS v11!)
+        1.0f / (0.6f * 0.6f),       // log_h2o
+        1.0f / (0.8f * 0.8f),       // log_aod_dust (clear-sky coarse dust prior ~0.012)
+        1.0f / (0.25f * 0.25f),     // p_dust
+        1.0f / (0.9f * 0.9f),       // log_aod_sulf (continental fine mode prior ~0.050)
+        1.0f / (0.7f * 0.7f),       // log_aod_ice (tight clear-sky cirrus prior)
+        sif_inv_sa2,                // sif_757 (anchored to 757 nm Fraunhofer pre-retrieval!)
+        a0_inv_sa2, 1.0f, 4.0f,     // O2A albedo / ocean glint
+        a0_inv_sa2, 1.0f, 4.0f,     // WCO2 albedo / ocean glint
+        a0_inv_sa2, 1.0f, 4.0f,     // SCO2 albedo / ocean glint
         eof_inv_sa2, eof_inv_sa2, eof_inv_sa2,
         eof_inv_sa2, eof_inv_sa2, eof_inv_sa2,
         eof_inv_sa2, eof_inv_sa2, eof_inv_sa2
@@ -491,7 +630,7 @@ __global__ void co2_retrieve_kernel(
     __shared__ AnchorVec sh_anch[3][N_ANCH];
     __shared__ AnchorVec sh_anch_p[4][3][N_ANCH]; // pert of x[5], x[6], x[7], x[8]
     __shared__ float sh_tau_s[3], sh_tau_s_p[4][3];
-    __shared__ double sh_red[BLOCK_THREADS];
+    __shared__ df64  sh_red[BLOCK_THREADS];
 
     // Helper: compute 30 parallel (3 bands x 10 anchors) polarized layered RT solves
     auto compute_anchors = [&](const float xv[NX], AnchorVec dst[3][N_ANCH], float dst_ts[3]) {
@@ -514,29 +653,41 @@ __global__ void co2_retrieve_kernel(
     };
 
     // Helper: evaluate exact band fine-grid reflectance R_hi(tau_g) + EXACT analytical derivatives!
-    // Uses log-linear anchor interpolation so Beer-Lambert is exact at every monochromatic wavenumber
-    // with ZERO chord overshoot inside strong O2-A / CO2 absorption lines!
+    // Land: Lambertian multiple-reflection coupling; Ocean: Polarized Cox-Munk direct-beam glint + diffuse water!
     auto eval_rad_hi = [&](int b, float tau_g, float alb_nu, float sif_term,
-                           const AnchorVec anch[N_ANCH], float /*tau_scat*/,
+                           const AnchorVec anch[N_ANCH], float tau_scat,
                            float& R_tot, float& dR_dtaug, float& dR_dalb) {
         float R_p, T_p, s_b, dRp, dTp, dsb;
         interp_anchor(anch, tau_g, R_p, T_p, s_b, dRp, dTp, dsb);
-        float den = fmaxf(1.0f - s_b * alb_nu, 0.25f);
-        float inv_den = 1.0f / den;
-        float R_unit_alb = T_p * inv_den;
-        R_tot = R_p + alb_nu * R_unit_alb + sif_term;
-        // Exact analytical dR_tot / d(alb_nu) = T_p / (1 - s_b * alb)^2
-        dR_dalb = R_unit_alb * inv_den;
-        // Exact analytical dR_tot / d(tau_g) matching eval_cost_block bit-for-bit!
-        float dsurf_dg = alb_nu * (dTp * inv_den + R_unit_alb * alb_nu * dsb * inv_den);
         float dsif_dg = (b == 0) ? (-sif_term / muv) : 0.0f;
-        dR_dtaug = dRp + dsurf_dg + dsif_dg;
+        if (!is_ocean) {
+            float den = fmaxf(1.0f - s_b * alb_nu, 0.25f);
+            float inv_den = 1.0f / den;
+            float R_unit_alb = T_p * inv_den;
+            R_tot = R_p + alb_nu * R_unit_alb + sif_term;
+            dR_dalb = R_unit_alb * inv_den;
+            float dsurf_dg = alb_nu * (dTp * inv_den + R_unit_alb * alb_nu * dsb * inv_den);
+            dR_dtaug = dRp + dsurf_dg + dsif_dg;
+        } else {
+            // Exact polarized Cox-Munk direct-beam specular glint + realistic open-ocean water-leaving term
+            // (liquid water is pitch black in NIR/SWIR: alb_d = 0.001 O2-A, 0.0002 WCO2/SCO2!)
+            float m0 = S.stokes[b][0];
+            float R_dir = m0 * expf(-fminf((tau_g + tau_scat) * airm, 40.0f));
+            float R_spec_unit = f_pol_glint[b] * R_dir;
+            float alb_d = (b == 0) ? 0.001f : 0.0002f;
+            float inv_dd = 1.0f / fmaxf(1.0f - s_b * alb_d, 0.25f);
+            float R_ua_d = T_p * inv_dd;
+            R_tot = R_p + alb_nu * R_spec_unit + alb_d * R_ua_d + sif_term;
+            dR_dalb = R_spec_unit;
+            float ddiff_dg = alb_d * (dTp * inv_dd + R_ua_d * alb_d * dsb * inv_dd);
+            dR_dtaug = dRp - airm * alb_nu * R_spec_unit + ddiff_dg + dsif_dg;
+        }
     };
 
-    // Helper: evaluate total cost (chi^2 + prior) for a state vector xv[NX] across all 3 bands
-    auto eval_cost_block = [&](const float xv[NX]) -> double {
+    // Helper: evaluate total cost (chi^2 + prior) for a state vector xv[NX] across all 3 bands in df64 (FP64_OPS = 0!)
+    auto eval_cost_block = [&](const float xv[NX]) -> df64 {
         compute_anchors(xv, sh_anch, sh_tau_s);
-        double loc_c = 0.0;
+        df64 loc_c = df64_from_float(0.0f);
         float xco2 = xv[0], cgrad = xv[1], dps = xv[2], dtk = xv[3], fh2o = expf(xv[4]);
         for (int b = 0; b < 3; ++b) {
             int Nnu = B.n_nu[b];
@@ -546,8 +697,7 @@ __global__ void co2_retrieve_kernel(
             float sif_b = (b == 0) ? (m0 * xv[9]) : 0.0f;
             float ts_b = sh_tau_s[b];
             for (int i = tid; i < Nnu; i += BLOCK_THREADS) {
-                // Note: channel index increases with wavelength => decreases with wavenumber!
-                float xn = 1.0f - i * inv_n; // -1 at high nu (short wl) .. +1 at low nu (long wl)
+                float xn = 1.0f - i * inv_n;
                 float alb = fmaxf(0.002f, a0 + a1 * xn + a2 * xn * xn);
                 float tg;
                 if (b == 0) {
@@ -560,22 +710,22 @@ __global__ void co2_retrieve_kernel(
                                    + fh2o * W.h2o_2[i]);
                 }
                 float R_tot, dR_dg, R_ua;
-                // SIF is attenuated by upward path exp(-tau_g / muv)
                 float sif_i = (b == 0) ? (sif_b * expf(-fminf(tg / muv, 30.0f))) : 0.0f;
                 eval_rad_hi(b, tg, alb, sif_i, sh_anch[b], ts_b, R_tot, dR_dg, R_ua);
                 W.hi_buf[0][i] = W.sol_fac[b][i] * R_tot;
             }
             __syncthreads();
 
-            // Convolve with exact measured 81-point ILS + Doppler shift!
+            // Convolve with exact measured 81-point ILS + Doppler shift (with zero-weight skip!)
             float shf = s_dopp_shift[b];
             int sh_i = (int)floorf(shf);
             float sh_f = shf - sh_i;
+            float omf = 1.0f - sh_f;
             const int* sidx = ILS.start_idx[b] + S.fp * N_CHAN;
             const float* wt = ILS.weights[b] + S.fp * N_CHAN * K_ILS;
             const uint8_t* bad = ILS.bad[b] + S.fp * N_CHAN;
             const float* eof_fp = ILS.has_eof ? (ILS.eof[b] + S.fp * K_EOF * N_CHAN) : nullptr;
-            float cont_b = fmaxf(1e10f, m0 * a0 * s_cont_sol[b]);
+            float cont_b = fmaxf(1e10f, m0 * (is_ocean ? f_pol_glint[b] : 1.0f) * a0 * s_cont_sol[b]);
             int eo = 19 + K_EOF * b;
             for (int c = tid; c < N_CHAN; c += BLOCK_THREADS) {
                 float sig = y_sig[b * N_CHAN + c];
@@ -585,7 +735,7 @@ __global__ void co2_retrieve_kernel(
                 float r_m = 0.0f;
                 for (int k = 0; k < K_ILS; ++k) {
                     int idx0 = max(0, min(Nnu - 2, ic + c_ils_off[k]));
-                    float v = (1.0f - sh_f) * W.hi_buf[0][idx0] + sh_f * W.hi_buf[0][idx0 + 1];
+                    float v = omf * W.hi_buf[0][idx0] + sh_f * W.hi_buf[0][idx0 + 1];
                     r_m = fmaf(wc[k], v, r_m);
                 }
                 if (eof_fp) {
@@ -594,22 +744,24 @@ __global__ void co2_retrieve_kernel(
                         r_m = fmaf(xv[eo + ke] * cont_b, eof_fp[ke * N_CHAN + c], r_m);
                     }
                 }
-                double res = ((double)y_obs[b * N_CHAN + c] - (double)r_m) / (double)sig;
-                loc_c += res * res;
+                float res = (y_obs[b * N_CHAN + c] - r_m) / sig;
+                loc_c = df64_kahan_ff(loc_c, res, res);
             }
             __syncthreads();
         }
-        sh_red[tid] = loc_c;
+        sh_red[tid] = df64_renorm(loc_c);
         __syncthreads();
+        #pragma unroll 1
         for (int off = BLOCK_THREADS >> 1; off > 0; off >>= 1) {
-            if (tid < off) sh_red[tid] += sh_red[tid + off];
+            if (tid < off) sh_red[tid] = df64_add(sh_red[tid], sh_red[tid + off]);
             __syncthreads();
         }
-        double tot = sh_red[0];
         if (tid == 0) {
+            df64 tot = sh_red[0];
+            #pragma unroll 1
             for (int j = 0; j < NX; ++j) {
-                double dx = (double)xv[j] - (double)x_prior[j];
-                tot += inv_sa2[j] * dx * dx;
+                float dx = xv[j] - x_prior[j];
+                tot = df64_add(tot, df64_mul(df64_from_float(inv_sa2[j]), df64_mul(df64_from_float(dx), df64_from_float(dx))));
             }
             sh_red[0] = tot;
         }
@@ -618,7 +770,7 @@ __global__ void co2_retrieve_kernel(
     };
 
     // Initial cost
-    double c_init = eval_cost_block(s_x);
+    df64 c_init = eval_cost_block(s_x);
     if (tid == 0) s_cost = c_init;
     __syncthreads();
 
@@ -641,29 +793,10 @@ __global__ void co2_retrieve_kernel(
             compute_anchors(xp, sh_anch_p[ap], sh_tau_s_p[ap]);
         }
 
-        // Zero shared normal equations
-        for (int idx = tid; idx < NX * NX; idx += BLOCK_THREADS) s_H[idx / NX][idx % NX] = 0.0;
-        if (tid < NX) s_g[tid] = 0.0;
+        // Zero normal equations in df64
+        for (int idx = tid; idx < NX * NX; idx += BLOCK_THREADS) W.H_mat[idx / NX][idx % NX] = df64_from_float(0.0f);
+        if (tid < NX) s_g[tid] = df64_from_float(0.0f);
         __syncthreads();
-
-        // Thread-local accumulation of H_loc (upper triangle 190 doubles) & g_loc (19 doubles)
-        // Wait: 190 doubles = 1520 bytes per thread -> too big for registers!
-        // Instead accumulate per band directly into shared s_H via atomicAdd (only 128 threads x 24 ch = 3072 ops, OR
-        // better yet: accumulate into 19-entry J_row in registers and use a fast block-wide reduction or warp-reduced atomicAdd!).
-        // Even cleaner: double atomicAdd on sm_75 (RTX 2070) is native hardware and for 2,600 channels across 128 threads
-        // we can accumulate per-thread into a tiny shared reduction OR compute H[i][j] via 190-way reduction!
-        // Actually: let's store per-channel (y-f)/sig and J[19] in a compact per-band shared/thread loop? No, even faster:
-        // Each thread handles ~24 channels total across 3 bands: accumulate J_c into thread-local float[NX],
-        // and atomicAdd into s_H (shared memory double atomicAdd isn't needed if we reduce in float or use CAS — wait:
-        // CUDA sm_75 DOES have native `atomicAdd(double*, double)` on GLOBAL memory, and `atomicAdd(float*, float)` on SHARED!).
-        // Wait: accumulating normal equations in FP64 via 19x19 reduction: we have 128 threads, and 19*(19+1)/2 = 190 entries!
-        // Or just accumulate in `float`? NO — CO2 needs sub-ppm FP64 normal equations!
-        // Look how clean a zero-atomic FP64 block reduction is:
-        // For each of the 3 bands, we already have 1016 channels -> store `r_ch[1016]` and `J_ch[NX][1016]` in W.hi_buf?
-        // WAIT A SECOND!! W.hi_buf is `11 * 10496 = 115,456` floats, while `20 * 1016 = 20,320` floats!!
-        // We can reuse `W.hi_buf` AFTER ILS convolution to store `r_ch[1016]` and `J_ch[NX][1016]`, then
-        // assign 1 thread per (i, j) pair (190 pairs!) to sum `sum_c J[i,c] * J[j,c]` in PURE FP64 WITH ZERO ATOMICS AND 100% COALESCED READS!!
-        // OH!! THAT IS PURE GENIUS!! ZERO ATOMICS, ZERO REGISTER SPILL, 100% FP64 ACCURACY!!
 
         float xco2 = s_x[0], cgrad = s_x[1], dps = s_x[2], dtk = s_x[3], fh2o = expf(s_x[4]);
         for (int b = 0; b < 3; ++b) {
@@ -700,52 +833,80 @@ __global__ void co2_retrieve_kernel(
                 eval_rad_hi(b, tg, alb, sif_i, sh_anch[b], ts_b, R_tot, dR_dg, R_ua);
 
                 W.hi_buf[0][i] = sf * R_tot;
-                W.hi_buf[1][i] = sf * R_ua;          // for exact albedo a0, a1, a2 derivatives!
-                W.hi_buf[2][i] = sf * dR_dg * dtg_dx0;
-                W.hi_buf[3][i] = sf * dR_dg * dtg_dx1;
+                W.hi_buf[1][i] = sf * R_ua;
+                if (b != 0) {
+                    W.hi_buf[2][i] = sf * dR_dg * dtg_dx0;
+                    W.hi_buf[3][i] = sf * dR_dg * dtg_dx1;
+                }
                 W.hi_buf[4][i] = sf * dR_dg * dtg_dx2;
                 W.hi_buf[5][i] = sf * dR_dg * dtg_dx3;
                 W.hi_buf[6][i] = sf * dR_dg * dtg_dx4;
 
-                // 4 aerosol/cirrus finite-difference derivatives using perturbed LSI anchors!
                 #pragma unroll
                 for (int ap = 0; ap < 4; ++ap) {
                     float Rp, dRp, Rup;
                     eval_rad_hi(b, tg, alb, sif_i, sh_anch_p[ap][b], sh_tau_s_p[ap][b], Rp, dRp, Rup);
                     W.hi_buf[7 + ap][i] = sf * (Rp - R_tot) * (1.0f / AER_EPS[ap]);
                 }
-                W.hi_buf[11][i] = (b == 0) ? (sf * m0 * sif_att) : 0.0f; // exact SIF derivative!
+                if (b == 0) W.hi_buf[11][i] = sf * m0 * sif_att;
             }
             __syncthreads();
 
-            // Convolve all 1016 channels with exact measured 81-point ILS + Doppler shift!
+            // Convolve all 1016 channels with exact measured 81-point ILS + zero-weight skip & band-active channels!
             float shf = s_dopp_shift[b];
             int sh_i = (int)floorf(shf);
             float sh_f = shf - sh_i;
+            float omf = 1.0f - sh_f;
             const int* sidx = ILS.start_idx[b] + S.fp * N_CHAN;
             const float* wt = ILS.weights[b] + S.fp * N_CHAN * K_ILS;
             const uint8_t* bad = ILS.bad[b] + S.fp * N_CHAN;
             const float* eof_fp = ILS.has_eof ? (ILS.eof[b] + S.fp * K_EOF * N_CHAN) : nullptr;
-            float cont_b = fmaxf(1e10f, m0 * a0 * s_cont_sol[b]);
+            float cont_b = fmaxf(1e10f, m0 * (is_ocean ? f_pol_glint[b] : 1.0f) * a0 * s_cont_sol[b]);
             int eo = 19 + K_EOF * b;
+            int ao = 10 + 3 * b;
             for (int c = tid; c < N_CHAN; c += BLOCK_THREADS) {
                 float sig = y_sig[b * N_CHAN + c];
                 if (bad[c] || sig > 1e25f) {
-                    #pragma unroll
-                    for (int j = 0; j <= NX; ++j) W.j_ch[j][c] = 0.0f;
+                    // Only need to zero active columns of this band + residual!
+                    if (b == 0) {
+                        for (int j = 2; j <= 9; ++j) W.j_ch[j][c] = 0.0f;
+                    } else {
+                        for (int j = 0; j <= 8; ++j) W.j_ch[j][c] = 0.0f;
+                    }
+                    W.j_ch[ao][c] = 0.0f; W.j_ch[ao + 1][c] = 0.0f; W.j_ch[ao + 2][c] = 0.0f;
+                    if (eof_fp) {
+                        for (int ke = 0; ke < K_EOF; ++ke) W.j_ch[eo + ke][c] = 0.0f;
+                    }
+                    W.j_ch[NX][c] = 0.0f;
                     continue;
                 }
                 int ic = sidx[c] + sh_i;
                 const float* wc = wt + c * K_ILS;
                 float acc[12] = {0};
-                for (int k = 0; k < K_ILS; ++k) {
-                    float wk = wc[k];
-                    int idx0 = max(0, min(Nnu - 2, ic + c_ils_off[k]));
-                    float omf = 1.0f - sh_f;
-                    #pragma unroll
-                    for (int m = 0; m < 12; ++m) {
-                        float v = omf * W.hi_buf[m][idx0] + sh_f * W.hi_buf[m][idx0 + 1];
-                        acc[m] = fmaf(wk, v, acc[m]);
+                if (b == 0) {
+                    for (int k = 0; k < K_ILS; ++k) {
+                        float wk = wc[k];
+                        int idx0 = max(0, min(Nnu - 2, ic + c_ils_off[k]));
+                        acc[0]  = fmaf(wk, omf * W.hi_buf[0][idx0]  + sh_f * W.hi_buf[0][idx0 + 1],  acc[0]);
+                        acc[1]  = fmaf(wk, omf * W.hi_buf[1][idx0]  + sh_f * W.hi_buf[1][idx0 + 1],  acc[1]);
+                        acc[4]  = fmaf(wk, omf * W.hi_buf[4][idx0]  + sh_f * W.hi_buf[4][idx0 + 1],  acc[4]);
+                        acc[5]  = fmaf(wk, omf * W.hi_buf[5][idx0]  + sh_f * W.hi_buf[5][idx0 + 1],  acc[5]);
+                        acc[6]  = fmaf(wk, omf * W.hi_buf[6][idx0]  + sh_f * W.hi_buf[6][idx0 + 1],  acc[6]);
+                        acc[7]  = fmaf(wk, omf * W.hi_buf[7][idx0]  + sh_f * W.hi_buf[7][idx0 + 1],  acc[7]);
+                        acc[8]  = fmaf(wk, omf * W.hi_buf[8][idx0]  + sh_f * W.hi_buf[8][idx0 + 1],  acc[8]);
+                        acc[9]  = fmaf(wk, omf * W.hi_buf[9][idx0]  + sh_f * W.hi_buf[9][idx0 + 1],  acc[9]);
+                        acc[10] = fmaf(wk, omf * W.hi_buf[10][idx0] + sh_f * W.hi_buf[10][idx0 + 1], acc[10]);
+                        acc[11] = fmaf(wk, omf * W.hi_buf[11][idx0] + sh_f * W.hi_buf[11][idx0 + 1], acc[11]);
+                    }
+                } else {
+                    for (int k = 0; k < K_ILS; ++k) {
+                        float wk = wc[k];
+                        int idx0 = max(0, min(Nnu - 2, ic + c_ils_off[k]));
+                        #pragma unroll
+                        for (int m = 0; m < 11; ++m) {
+                            float v = omf * W.hi_buf[m][idx0] + sh_f * W.hi_buf[m][idx0 + 1];
+                            acc[m] = fmaf(wk, v, acc[m]);
+                        }
                     }
                 }
                 float r_m = acc[0];
@@ -757,9 +918,10 @@ __global__ void co2_retrieve_kernel(
                 }
                 float inv_s = 1.0f / sig;
                 float xn_c = 1.0f - (float)ic * inv_n;
-                // Pack NX-column Jacobian & weighted residual for channel c
-                W.j_ch[0][c] = acc[2] * inv_s;
-                W.j_ch[1][c] = acc[3] * inv_s;
+                if (b != 0) {
+                    W.j_ch[0][c] = acc[2] * inv_s;
+                    W.j_ch[1][c] = acc[3] * inv_s;
+                }
                 W.j_ch[2][c] = acc[4] * inv_s;
                 W.j_ch[3][c] = acc[5] * inv_s;
                 W.j_ch[4][c] = acc[6] * inv_s;
@@ -767,10 +929,7 @@ __global__ void co2_retrieve_kernel(
                 W.j_ch[6][c] = acc[8] * inv_s;
                 W.j_ch[7][c] = acc[9] * inv_s;
                 W.j_ch[8][c] = acc[10] * inv_s;
-                W.j_ch[9][c] = acc[11] * inv_s;
-                #pragma unroll
-                for (int k = 10; k < NX; ++k) W.j_ch[k][c] = 0.0f;
-                int ao = 10 + 3 * b;
+                if (b == 0) W.j_ch[9][c] = acc[11] * inv_s;
                 float su = acc[1] * inv_s;
                 W.j_ch[ao][c]     = su;
                 W.j_ch[ao + 1][c] = su * xn_c;
@@ -782,58 +941,81 @@ __global__ void co2_retrieve_kernel(
                         W.j_ch[eo + ke][c] = cf * eof_fp[ke * N_CHAN + c];
                     }
                 }
-                W.j_ch[NX][c]     = (y_obs[b * N_CHAN + c] - r_m) * inv_s;
+                W.j_ch[NX][c] = (y_obs[b * N_CHAN + c] - r_m) * inv_s;
             }
             __syncthreads();
 
-            // Zero-atomic FP64 accumulation into s_H[NX][NX] and s_g[NX] (190 upper pairs across 128 threads!)
-            for (int pair = tid; pair < NX * (NX + 1) / 2; pair += BLOCK_THREADS) {
-                // Decode upper-triangle (r, c)
-                int r = 0, rem = pair;
-                while (rem >= NX - r) { rem -= (NX - r); ++r; }
-                int col = r + rem;
-                double s = 0.0;
+            // Active-column zero-atomic df64 accumulation into s_H & s_g (3.53x fewer pairs than dense 28x28, FP64_OPS = 0!)
+            int act[16];
+            int n_act = 0;
+            if (b == 0) {
+                for (int j = 2; j <= 9; ++j) act[n_act++] = j;
+            } else {
+                for (int j = 0; j <= 8; ++j) act[n_act++] = j;
+            }
+            act[n_act++] = ao; act[n_act++] = ao + 1; act[n_act++] = ao + 2;
+            if (eof_fp) {
+                for (int ke = 0; ke < K_EOF; ++ke) act[n_act++] = eo + ke;
+            }
+            int n_pairs = n_act * (n_act + 1) / 2;
+            for (int pair = tid; pair < n_pairs; pair += BLOCK_THREADS) {
+                int ir = 0, rem = pair;
+                while (rem >= n_act - ir) { rem -= (n_act - ir); ++ir; }
+                int ic_a = ir + rem;
+                int r = act[ir], col = act[ic_a];
+                df64 s = df64_from_float(0.0f);
                 const float* jr = W.j_ch[r];
                 const float* jc = W.j_ch[col];
-                for (int k = 0; k < N_CHAN; ++k) s += (double)jr[k] * (double)jc[k];
-                s_H[r][col] += s;
-                if (r != col) s_H[col][r] += s;
+                for (int k = 0; k < N_CHAN; ++k) s = df64_kahan_ff(s, jr[k], jc[k]);
+                s = df64_renorm(s);
+                W.H_mat[r][col] = df64_add(W.H_mat[r][col], s);
+                if (r != col) W.H_mat[col][r] = df64_add(W.H_mat[col][r], s);
             }
-            if (tid < NX) {
-                double s = 0.0;
-                const float* jr = W.j_ch[tid];
+            if (tid < n_act) {
+                int r = act[tid];
+                df64 s = df64_from_float(0.0f);
+                const float* jr = W.j_ch[r];
                 const float* rr = W.j_ch[NX];
-                for (int k = 0; k < N_CHAN; ++k) s += (double)jr[k] * (double)rr[k];
-                s_g[tid] += s;
+                for (int k = 0; k < N_CHAN; ++k) s = df64_kahan_ff(s, jr[k], rr[k]);
+                s_g[r] = df64_add(s_g[r], df64_renorm(s));
             }
             __syncthreads();
         }
 
-        // Add prior gradient on thread 0 & try up to 3 LM damping retries
-        if (tid == 0) {
-            for (int j = 0; j < NX; ++j) s_g[j] -= inv_sa2[j] * ((double)s_x[j] - (double)x_prior[j]);
+        // Add prior gradient in parallel across tid < NX & try up to 3 LM damping retries
+        if (tid < NX) {
+            float dxp = s_x[tid] - x_prior[tid];
+            s_g[tid] = df64_sub(s_g[tid], df64_mul(df64_from_float(inv_sa2[tid]), df64_from_float(dxp)));
         }
         __syncthreads();
 
         for (int tri = 0; tri < 3; ++tri) {
-            if (tid == 0) {
-                double A[NX][NX], dx[NX];
-                double lam = (double)s_lam;
-                for (int i = 0; i < NX; ++i) {
-                    for (int j = 0; j < NX; ++j) A[i][j] = s_H[i][j];
-                    A[i][i] += inv_sa2[i];
-                    A[i][i] += lam * fmax(A[i][i], 1.0) + 1e-6;
+            // Assemble damped normal matrix s_A in parallel across block
+            df64 d_lam = df64_from_float(s_lam);
+            for (int idx = tid; idx < NX * NX; idx += BLOCK_THREADS) {
+                int i = idx / NX, j = idx % NX;
+                df64 v = W.H_mat[i][j];
+                if (i == j) {
+                    v = df64_add(v, df64_from_float(inv_sa2[i]));
+                    df64 dscale = (v.hi > 1.0f) ? v : df64_from_float(1.0f);
+                    v = df64_add(v, df64_add(df64_mul(d_lam, dscale), df64_from_float(1e-6f)));
                 }
-                if (solve_chol_nx(A, s_g, dx)) {
-                    double max_step = 0.0;
+                s_A[i][j] = v;
+            }
+            __syncthreads();
+
+            bool chol_ok = solve_chol_nx_block(s_A, s_g, s_dx, s_chol_ok, tid);
+            if (tid == 0) {
+                if (chol_ok) {
+                    float max_step = 0.0f;
                     for (int j = 0; j < NX; ++j) {
-                        double slim = (j == 2) ? 10.0 : ((j == 3) ? 4.0 : ((j >= 5 && j <= 8) ? 1.0 : ((j >= 19) ? 4.0 : 0.15)));
-                        double d = fmax(-slim, fmin(slim, dx[j]));
-                        s_xt[j] = s_x[j] + (float)d;
-                        max_step = fmax(max_step, fabs(d));
+                        float slim = (j == 2) ? 10.0f : ((j == 3) ? 4.0f : ((j >= 5 && j <= 8) ? 1.0f : ((j >= 19) ? 4.0f : (is_ocean && j >= 10 && j < 19 ? 1.5f : 0.15f))));
+                        float d = fmaxf(-slim, fminf(slim, df64_to_float(s_dx[j])));
+                        s_xt[j] = s_x[j] + d;
+                        max_step = fmaxf(max_step, fabsf(d));
                     }
-                    clamp_co2_state(s_xt);
-                    if (max_step < 2e-4) s_done = 1;
+                    clamp_co2_state(s_xt, is_ocean);
+                    if (max_step < 2e-4f) s_done = 1;
                 } else {
                     for (int j = 0; j < NX; ++j) s_xt[j] = s_x[j];
                     s_lam = fminf(1e5f, s_lam * 10.0f);
@@ -841,15 +1023,16 @@ __global__ void co2_retrieve_kernel(
             }
             __syncthreads();
 
-            double c_try = eval_cost_block(s_xt);
+            df64 c_try = eval_cost_block(s_xt);
             __shared__ int s_acc;
             if (tid == 0) {
-                if (c_try < s_cost) {
-                    double rel = (s_cost - c_try) / fmax(s_cost, 1.0);
+                df64 c_diff = df64_sub(s_cost, c_try);
+                if (c_diff.hi > 0.0f) {
+                    float rel = df64_to_float(c_diff) / fmaxf(s_cost.hi, 1.0f);
                     s_cost = c_try;
                     for (int j = 0; j < NX; ++j) s_x[j] = s_xt[j];
                     s_lam = fmaxf(1e-4f, s_lam * 0.35f);
-                    if (rel < 5e-4) s_done = 1;
+                    if (rel < 5e-4f) s_done = 1;
                     s_acc = 1;
                 } else {
                     s_lam = fminf(1e5f, s_lam * 5.0f);
@@ -890,14 +1073,16 @@ __global__ void co2_retrieve_kernel(
         float shf = s_dopp_shift[b];
         int sh_i = (int)floorf(shf);
         float sh_f = shf - sh_i;
+        float omf = 1.0f - sh_f;
         const int* sidx = ILS.start_idx[b] + S.fp * N_CHAN;
         const float* wt = ILS.weights[b] + S.fp * N_CHAN * K_ILS;
         const uint8_t* bad = ILS.bad[b] + S.fp * N_CHAN;
         const float* eof_fp = ILS.has_eof ? (ILS.eof[b] + S.fp * K_EOF * N_CHAN) : nullptr;
-        float cont_b = fmaxf(1e10f, m0 * a0 * s_cont_sol[b]);
+        float cont_b = fmaxf(1e10f, m0 * (is_ocean ? f_pol_glint[b] : 1.0f) * a0 * s_cont_sol[b]);
+        float inv_cont = 1.0f / cont_b;
         int eo = 19 + K_EOF * b;
         float* rdump = res_dump_all ? (res_dump_all + ((size_t)sid * 3 + b) * N_CHAN) : nullptr;
-        double s_e2 = 0.0;
+        df64 s_e2 = df64_from_float(0.0f);
         int n_ok = 0;
         for (int c = tid; c < N_CHAN; c += BLOCK_THREADS) {
             float sig = y_sig[b * N_CHAN + c];
@@ -910,28 +1095,28 @@ __global__ void co2_retrieve_kernel(
             float rm = 0.0f;
             for (int k = 0; k < K_ILS; ++k) {
                 int idx0 = max(0, min(Nnu - 2, ic + c_ils_off[k]));
-                rm = fmaf(wc[k], (1.0f - sh_f) * W.hi_buf[0][idx0] + sh_f * W.hi_buf[0][idx0 + 1], rm);
+                rm = fmaf(wc[k], omf * W.hi_buf[0][idx0] + sh_f * W.hi_buf[0][idx0 + 1], rm);
             }
             if (eof_fp) {
                 #pragma unroll
                 for (int ke = 0; ke < K_EOF; ++ke) rm = fmaf(s_x[eo + ke] * cont_b, eof_fp[ke * N_CHAN + c], rm);
             }
-            double df = (double)y_obs[b * N_CHAN + c] - (double)rm;
-            if (rdump) rdump[c] = (float)(df / (double)cont_b);
-            s_e2 += df * df;
+            float df_n = (y_obs[b * N_CHAN + c] - rm) * inv_cont;
+            if (rdump) rdump[c] = df_n;
+            s_e2 = df64_kahan_ff(s_e2, df_n, df_n);
             n_ok++;
         }
-        sh_red[tid] = s_e2;
+        sh_red[tid] = df64_renorm(s_e2);
         __shared__ int sh_cnt[BLOCK_THREADS];
         sh_cnt[tid] = n_ok;
         __syncthreads();
+        #pragma unroll 1
         for (int off = BLOCK_THREADS >> 1; off > 0; off >>= 1) {
-            if (tid < off) { sh_red[tid] += sh_red[tid + off]; sh_cnt[tid] += sh_cnt[tid + off]; }
+            if (tid < off) { sh_red[tid] = df64_add(sh_red[tid], sh_red[tid + off]); sh_cnt[tid] += sh_cnt[tid + off]; }
             __syncthreads();
         }
         if (tid == 0) {
-            float cont = fmaxf(1e10f, S.stokes[b][0] * s_x[10 + 3 * b] * s_cont_sol[b]);
-            s_rms_pct[b] = (sh_cnt[0] > 0) ? (float)(100.0 * sqrt(sh_red[0] / sh_cnt[0]) / cont) : 99.9f;
+            s_rms_pct[b] = (sh_cnt[0] > 0) ? (100.0f * sqrtf(fmaxf(0.0f, sh_red[0].hi / (float)sh_cnt[0]))) : 99.9f;
         }
         __syncthreads();
     }
@@ -967,8 +1152,12 @@ DevPhysicsBundle upload_physics_bundle(const HostPhysicsBundle& H) {
     DevPhysicsBundle D{};
     D.use_absco = H.use_absco;
     for (int b = 0; b < 3; ++b) {
-        D.n_nu[b] = H.n_nu[b]; D.nu0[b] = H.nu0[b]; D.dnu[b] = H.dnu[b];
-        D.wl_c[b] = H.wl_c[b]; D.tau_ray_1atm[b] = H.tau_ray_1atm[b];
+        D.n_nu[b] = H.n_nu[b];
+        D.nu0[b] = (float)H.nu0[b];
+        D.dnu[b] = (float)H.dnu[b];
+        D.wl_c[b] = (float)H.wl_c[b];
+        D.tau_ray_1atm[b] = (float)H.tau_ray_1atm[b];
+        D.nu0_over_dnu[b] = (float)(H.nu0[b] / H.dnu[b]);
     }
     auto up = [](const std::vector<float>& v) {
         float* p = nullptr;
@@ -999,6 +1188,10 @@ void free_physics_bundle(DevPhysicsBundle& D) {
 DevILS upload_ils(const HostILS& H) {
     DevILS D{};
     D.has_eof = H.has_eof;
+    for (int fp = 0; fp < 8; ++fp) {
+        D.sif_c0[fp] = H.sif_c0[fp];
+        D.sif_c1[fp] = H.sif_c1[fp];
+    }
     for (int b = 0; b < 3; ++b) {
         CUDA_CHECK(cudaMalloc(&D.start_idx[b], H.start_idx[b].size() * sizeof(int)));
         CUDA_CHECK(cudaMemcpy(D.start_idx[b], H.start_idx[b].data(), H.start_idx[b].size() * sizeof(int), cudaMemcpyHostToDevice));
